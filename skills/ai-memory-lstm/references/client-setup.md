@@ -39,11 +39,11 @@ Configure a scoped profile (`owner`, `work`, or `personal`) via the SSH stdio br
 
 ## 3. Configure Your Local LSTM Domain
 
-1. Choose an explicit local folder (for example, `~/Documents/ai-memory-local/fitness`).
-2. Copy the starter files from `templates/` into `<memory_root>/<domain>/`:
+1. All LSTM domain folders default to **that machine's `~/Documents/<domain>/`** (for example, `~/Documents/fitness-agent/` or `~/Documents/career-agent/`). Only that dedicated domain folder is managed — unrelated files in `~/Documents` are never scanned or uploaded.
+2. Copy the starter files from `templates/` into `~/Documents/<domain>/`:
    - `state/cell_state.md`
    - `state/hidden_state.md`
    - `plans/<topic>.md`
    - `logs/YYYY-MM.md`
    - `archive/forget_gate.md`
-3. Start in `sync_mode: manual` and run a test sync on one file before opting that domain into `sync_mode: auto_on_checkpoint`.
+3. Start in `sync_mode: manual` and sync changed files to `ai-memory` via `sync_document` whenever MCP is available on that machine before opting a domain into `sync_mode: auto_on_checkpoint`. If MCP is offline or unavailable, local edits stay safely in `~/Documents/<domain>/` until the next sync.

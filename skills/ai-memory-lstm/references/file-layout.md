@@ -1,9 +1,9 @@
 # LSTM Memory Folder Layout
 
-Each tracked domain lives under a user-selected `memory_root` so it remains 100% human-readable and usable independently of AI Memory:
+Each tracked domain lives in its own dedicated folder under **that machine's `~/Documents`** by default (`~/Documents/<domain>/`, such as `~/Documents/fitness-agent/` or `~/Documents/career-agent/`, or another user-selected `memory_root`) so it remains 100% human-readable, consistent across machines, and usable offline independently of AI Memory:
 
 ```text
-<memory_root>/<domain>/
+~/Documents/<domain>/             # Default: <memory_root>/<domain>/ (e.g. ~/Documents/fitness-agent/)
 ├── README.md                 # Domain overview, file roles, update rules, scope & sync mode
 ├── state/
 │   ├── cell_state.md         # Long-term durable facts, goals, constraints, milestones
@@ -16,6 +16,8 @@ Each tracked domain lives under a user-selected `memory_root` so it remains 100%
 │   └── forget_gate.md        # Compact lessons and superseded phase summaries
 └── .ai-memory-sync.json      # Local sync cache (NEVER contains tokens or secrets)
 ```
+
+> **Strict Boundary:** Only files inside the chosen `~/Documents/<domain>/` directory belong to this LSTM domain. Never scan or upload unrelated files or sibling folders in `~/Documents`.
 
 ## File Roles & Boundaries
 

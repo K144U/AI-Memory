@@ -14,20 +14,21 @@ Maintain a human-readable, local LSTM-style Markdown memory folder and synchroni
 
 ## Settings Contract
 
-Every tracked domain requires explicit user configuration before writing or syncing:
+Every tracked domain stores all of its LSTM documents inside a dedicated domain folder under **that machine's `~/Documents`** by default (`$HOME/Documents/<domain>/` on Linux/macOS, `%USERPROFILE%\Documents\<domain>\` on Windows — e.g., `~/Documents/fitness-agent/`, `~/Documents/career-agent/`):
 
 ```yaml
-memory_root: "<user-selected path>"   # Required before writing locally; NEVER scan ~ or ~/Documents
-domain: "fitness"                     # Folder name under memory_root
+memory_root: "~/Documents"            # Default root on the current machine (override if user picks another)
+domain: "fitness-agent"               # Dedicated domain subfolder under memory_root (e.g. fitness-agent, career-agent)
 scope_id: "personal"                  # Target AI Memory scope (must match credential permissions)
 sync_mode: "manual"                   # manual (default) | auto_on_checkpoint
 checkpoint: "end_of_session"          # end_of_session | explicit_sync_only
 include_archived: false
 ```
 
-- **Local persistence and remote sync are separate toggles.** `sync_mode: manual` is the safe default.
-- Never assume `~/Documents` or the home directory is eligible for scanning or upload. If `memory_root` is unset and the user asks to persist memory, ask them to choose a folder first; otherwise keep the conversation ephemeral.
-- Never store bearer tokens, API keys, passwords, or private SSH keys in any Markdown file or in `.ai-memory-sync.json`.
+- **Dedicated `~/Documents/<domain>/` convention:** Place all LSTM-managed documents (`README.md`, `state/cell_state.md`, `state/hidden_state.md`, `plans/*.md`, `logs/YYYY-MM.md`, `archive/forget_gate.md`, `.ai-memory-sync.json`) under `~/Documents/<domain>/` on whichever machine you are working on, so local notes remain portable, predictable, and usable offline.
+- **Strict folder boundary (never scan sibling files):** Operate **strictly inside** `<memory_root>/<domain>/`. **NEVER scan `~` or arbitrary unrelated files/folders in `~/Documents`** (such as PDFs, resumes, or unrelated directories). Confirm the target `<domain>` folder name before creating a brand-new domain folder.
+- **Sync with MCP when available:** Local persistence and remote sync work together cleanly. Whenever the `ai-memory` MCP server is connected and available, sync changed files from `~/Documents/<domain>/` into the matching `scope_id` via `sync_document` (on user sync request or opted-in `auto_on_checkpoint`). If `ai-memory` MCP is unavailable or offline on the current machine, keep all updates safely in `~/Documents/<domain>/` and sync them cleanly next time MCP is reachable using the same deterministic `idempotency_key`.
+- **No secrets in local files:** Never store bearer tokens, API keys, passwords, or private SSH keys in any Markdown file or in `.ai-memory-sync.json`.
 
 ## Per-Turn Decision Procedure
 

@@ -382,7 +382,7 @@ For dedicated Linux hosts running `ai-memory.service` on `127.0.0.1:8765` (with 
 - **Direct chat sync (memories & tasks via MCP):**
   > Use the `ai-memory` MCP to save our key facts, decisions, state, and tasks from this chat under the `personal` (or `work` / `shared`) scope. Follow `open_context` → `start_session` → `append_events` → `create_memory`/`create_task` → `end_session`.
 - **LSTM folder + incremental file sync (with `ai-memory-lstm` installed):**
-  > Use the `ai-memory-lstm` skill with `memory_root: ~/Documents/ai-memory-local`, `domain: fitness`, `scope_id: personal`, `sync_mode: manual`. Update my local LSTM files from this chat, then sync only changed files to `ai-memory` using `sync_document`.
+  > Use the `ai-memory-lstm` skill with `memory_root: ~/Documents`, `domain: fitness-agent` *(or `career-agent`, etc.)*, `scope_id: personal`, `sync_mode: manual`. Save all LSTM documents under `~/Documents/<domain>/` on this machine (without scanning unrelated files in `~/Documents`), and sync changed files to `ai-memory` via `sync_document` whenever MCP is available.
 - **Read it back from another agent or machine:**
   > Use `ai-memory`. Call `open_context`, then use `answer_memory` to summarize my current `<domain>` plan, goals, and recent progress with citations.
 
