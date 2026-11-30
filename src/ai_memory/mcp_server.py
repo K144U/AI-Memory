@@ -13,7 +13,9 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 SERVER_INSTRUCTIONS = (
     "Portable AI Memory Service. Follow this mandatory lifecycle on every session:\n"
-    "1. Call `open_context` FIRST to get `context_id`, permitted scopes, and inline operating rules.\n"
+    "1. Call `open_context` FIRST to get `context_id`, permitted scopes, inline rules, and a compact `catalog` map. "
+    "Use `catalog_page` or `search_memory` for broader discovery, then `read_page` / `read_records` only for selected relevant IDs. "
+    "Do NOT recursively call `vault_list` for routine context discovery.\n"
     "2. Whenever the user shares facts, temporary activities/experiments, preferences, decisions, or task/reminder requests, "
     "start a session with `start_session` and call `append_events` with the FULL accessible user message verbatim "
     "(never drop a clause; use field `speaker: 'user'`, NOT `role`).\n"
@@ -89,7 +91,7 @@ _EVENT_ITEM_SCHEMA: dict[str, Any] = {
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "open_context",
-        "description": "Open a scoped application context and receive a compact, scope-filtered bootstrap packet with inline mandatory operating rules. Always call this first.",
+        "description": "Call first. Opens a scoped context and returns a compact permitted overview/catalog plus inline rules. Use this map before listing directories; do not recursively enumerate the vault for routine context.",
         "inputSchema": {
             "type": "object",
             "required": ["purpose"],
@@ -101,6 +103,17 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Optional subset of scopes to request (intersected with credential permissions).",
                 },
                 "project_id": {"type": "string"},
+                "catalog_limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "Optional max remaining catalog entries on startup page (default 30, max 50).",
+                },
+                "include_note_catalog": {
+                    "type": "boolean",
+                    "description": "Whether to include ordinary non-managed vault notes in the startup catalog (default false).",
+                },
+                "include_archived": {"type": "boolean"},
             },
         },
     },
@@ -146,8 +159,32 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "catalog_page",
+        "description": "Continue catalog discovery or filter by project, area, kind, status, or query. Returns compact titles, short descriptions, and IDs without full bodies.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["context_id"],
+            "properties": {
+                "context_id": {"type": "string"},
+                "cursor": {"type": "string", "description": "Opaque continuation cursor from open_context or a prior catalog_page."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 30},
+                "project_id": {"type": "string"},
+                "area": {"type": "string", "description": "Optional scope/area filter (intersected with context scopes)."},
+                "kinds": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {"type": "string", "enum": ["memory", "task", "project", "document", "session", "note"]},
+                },
+                "statuses": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                "query": {"type": "string", "maxLength": 500},
+                "include_notes": {"type": "boolean"},
+                "include_archived": {"type": "boolean"},
+            },
+        },
+    },
+    {
         "name": "search_memory",
-        "description": "Search permitted memories, tasks, projects, sessions, and documents within the active context's scopes.",
+        "description": "Use for task-focused lexical retrieval; filter by kind, project_id, or scopes, then read only selected IDs.",
         "inputSchema": {
             "type": "object",
             "required": ["context_id", "query"],
@@ -155,6 +192,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "context_id": {"type": "string"},
                 "query": {"type": "string"},
                 "kind": {"type": "string", "enum": ["memory", "task", "project", "session", "document"]},
+                "project_id": {"type": "string"},
                 "scopes": {"type": "array", "items": {"type": "string"}},
                 "include_archived": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
@@ -163,7 +201,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "read_page",
-        "description": "Read an authorized record by ID (mem_*, task_*, prj_*, ses_*, doc_*, evt_*) or an allowlisted policy path (e.g. 'START-HERE.md', 'System/Rules/CREATE.md').",
+        "description": "Read full content of one selected record ID (mem_*, task_*, prj_*, ses_*, doc_*, evt_*) or allowlisted policy path after selecting it from the catalog or search.",
         "inputSchema": {
             "type": "object",
             "required": ["context_id", "record_id"],
@@ -171,6 +209,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "context_id": {"type": "string"},
                 "record_id": {"type": "string"},
                 "max_chars": {"type": "integer", "minimum": 1},
+            },
+        },
+    },
+    {
+        "name": "read_records",
+        "description": "Read full content of up to 10 selected record IDs in one bounded batch after selecting them from the catalog or search. Each ID is authorized independently.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["context_id", "record_ids"],
+            "properties": {
+                "context_id": {"type": "string"},
+                "record_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {"type": "string"},
+                },
+                "max_chars_per_record": {"type": "integer", "minimum": 1},
+                "total_max_chars": {"type": "integer", "minimum": 1},
             },
         },
     },
@@ -391,6 +448,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+# Filesystem tools expose ordinary vault notes without host-shell execution.
+_VAULT_FIELDS = {
+    "context_id": {"type": "string"}, "idempotency_key": {"type": "string"},
+    "path": {"type": "string", "maxLength": 2048}, "destination": {"type": "string", "maxLength": 2048},
+    "recursive": {"type": "boolean"}, "archived": {"type": "boolean"},
+    "text": {"type": "string", "maxLength": 200000}, "expected_hash": {"type": ["string", "null"]},
+    "source_event_id": {"type": "string"},
+}
+for _name, _description, _required, _fields in [
+    ("vault_list", "Folder navigation and administrative/audit directory listing for permitted vault folders. Do NOT use recursively for routine startup discovery; use open_context and catalog_page first.", ["context_id", "path"], ["path", "recursive", "archived"]),
+    ("vault_read", "Read a vault Markdown body. Managed metadata is protected and scoped. This also reads ordinary notes absent from search_memory.", ["context_id", "path"], ["path"]),
+    ("vault_write", "Save an ordinary Markdown note or PROFILE body with captured user source and optimistic hash. Use update_memory/update_task for indexed records; never forge frontmatter.", ["context_id", "idempotency_key", "path", "text", "source_event_id"], ["path", "text", "expected_hash", "source_event_id"]),
+    ("vault_mkdir", "Create registered area directories or nested area folders. Scope permissions apply.", ["context_id", "idempotency_key", "path"], ["path"]),
+    ("vault_move", "Rename a file or custom folder inside one area; preserves record IDs. Does not rewrite path-based wiki links.", ["context_id", "idempotency_key", "path", "destination"], ["path", "destination"]),
+    ("vault_copy", "Copy an ordinary Markdown note within one area. Managed IDs and recursive copying are refused.", ["context_id", "idempotency_key", "path", "destination"], ["path", "destination"]),
+    ("vault_remove", "Archive a managed memory/task, or retain an ordinary note in area/Trash. This is not permanent forgetting.", ["context_id", "idempotency_key", "path"], ["path"]),
+    ("vault_rmdir", "Remove an empty custom directory, never an area root or nonempty folder.", ["context_id", "idempotency_key", "path"], ["path"]),
+]:
+    TOOL_DEFINITIONS.append({"name": _name, "description": _description,
+        "inputSchema": {"type": "object", "required": _required,
+            "properties": {k: _VAULT_FIELDS[k] for k in ["context_id", *(["idempotency_key"] if "idempotency_key" in _required else []), *_fields]}}})
 
 
 def handle_jsonrpc(core: MemoryCore, client: ClientIdentity, request: dict[str, Any]) -> dict[str, Any] | None:

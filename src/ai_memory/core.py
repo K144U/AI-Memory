@@ -12,6 +12,15 @@ from typing import Any
 
 from .access import AccessPolicy, ClientIdentity, intersect_scopes, require_scope
 from .bootstrap import init_memory_home
+from .catalog import (
+    DEFAULT_BATCH_READ_MAX_IDS,
+    DEFAULT_BATCH_READ_PER_RECORD_CHARS,
+    DEFAULT_BATCH_READ_TOTAL_CHARS,
+    DEFAULT_CATALOG_PAGE_LIMIT,
+    DEFAULT_OPEN_CONTEXT_MAX_BYTES,
+    MAX_CATALOG_PAGE_LIMIT,
+)
+from .catalog_service import _project_accessible, build_catalog_page
 from .config import MemoryConfig
 from .consolidation import ConsolidationProvider, StubConsolidationProvider
 from .documents import delete_document_artifacts
@@ -37,6 +46,7 @@ from .tasks import (
     validate_task_transition,
 )
 from .views import build_bootstrap_packet, render_owner_summary_markdown
+from .vault_terminal import handler as vault_handler
 
 MEMORY_UPDATE_ALLOWLIST = frozenset(
     {"title", "body", "status", "valid_from", "valid_until", "occurred_at", "relations", "sources"}
@@ -68,6 +78,7 @@ MUTATING_OPERATIONS = frozenset(
         "archive_record",
         "forget_record",
         "register_area",
+        "vault_write", "vault_mkdir", "vault_move", "vault_copy", "vault_remove", "vault_rmdir",
     }
 )
 
@@ -296,7 +307,7 @@ class MemoryCore:
                 # Reconstruct durable outcome from committed journal metadata & disk state (F04)
                 self.index.reconcile_vault(self.config.vault_dir)
                 reconstructed_data: dict[str, Any] = {"mutation_id": j_entry["mutation_id"], "recovered": True}
-                for field in ("record_id", "session_id", "document_id", "scope_id"):
+                for field in ("record_id", "session_id", "document_id", "scope_id", "path", "sha256", "archived"):
                     if meta.get(field) is not None:
                         reconstructed_data[field] = meta[field]
                 rid = meta.get("record_id") or meta.get("session_id") or meta.get("document_id")
@@ -362,6 +373,19 @@ class MemoryCore:
         if requested_scopes is not None and not isinstance(requested_scopes, list):
             raise MemoryServiceError("validation_failed", "'scopes' must be a list of scope IDs")
         project_id = payload.get("project_id")
+        if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
+            raise MemoryServiceError("validation_failed", "'project_id' must be a non-empty string when provided")
+        project_id = project_id.strip() if isinstance(project_id, str) else None
+
+        raw_cat_limit = payload.get("catalog_limit", DEFAULT_CATALOG_PAGE_LIMIT)
+        if not isinstance(raw_cat_limit, int) or isinstance(raw_cat_limit, bool) or raw_cat_limit < 1 or raw_cat_limit > MAX_CATALOG_PAGE_LIMIT:
+            raise MemoryServiceError(
+                "validation_failed",
+                f"'catalog_limit' must be an integer between 1 and {MAX_CATALOG_PAGE_LIMIT}",
+            )
+        include_note_catalog = bool(payload.get("include_note_catalog", False))
+        include_archived = bool(payload.get("include_archived", False))
+        max_bytes = int(payload.get("max_bytes", DEFAULT_OPEN_CONTEXT_MAX_BYTES))
 
         effective_scopes = intersect_scopes(client.allowed_scopes, requested_scopes)
         if not effective_scopes:
@@ -389,6 +413,12 @@ class MemoryCore:
             index=self.index,
             allowed_scopes=effective_scopes,
             project_id=project_id,
+            areas_registry=self.areas,
+            ctx=ctx,
+            catalog_limit=raw_cat_limit,
+            include_note_catalog=include_note_catalog,
+            include_archived=include_archived,
+            max_bytes=max_bytes,
         )
         return {
             "context_id": ctx["context_id"],
@@ -670,11 +700,99 @@ class MemoryCore:
 
     # -- Retrieval ------------------------------------------------------------
 
+    def catalog_page(
+        self, *, client: ClientIdentity, ctx: dict[str, Any], payload: dict[str, Any], warnings: list[str]
+    ) -> dict[str, Any]:
+        return build_catalog_page(
+            config=self.config,
+            index=self.index,
+            client=client,
+            ctx=ctx,
+            payload=payload,
+        )
+
+    def read_records(
+        self, *, client: ClientIdentity, ctx: dict[str, Any], payload: dict[str, Any], warnings: list[str]
+    ) -> dict[str, Any]:
+        """Bounded batch read with per-record authorization and aggregate size cap (Section 10.3)."""
+        record_ids = payload.get("record_ids")
+        if not isinstance(record_ids, list) or not record_ids:
+            raise MemoryServiceError("validation_failed", "read_records requires a non-empty 'record_ids' array")
+        if len(record_ids) > DEFAULT_BATCH_READ_MAX_IDS:
+            raise MemoryServiceError(
+                "validation_failed",
+                f"read_records accepts at most {DEFAULT_BATCH_READ_MAX_IDS} record IDs per call",
+            )
+        per_record_chars = int(payload.get("max_chars_per_record", DEFAULT_BATCH_READ_PER_RECORD_CHARS))
+        total_max_chars = int(payload.get("total_max_chars", DEFAULT_BATCH_READ_TOTAL_CHARS))
+        if per_record_chars < 1 or total_max_chars < 1:
+            raise MemoryServiceError("validation_failed", "max_chars_per_record and total_max_chars must be >= 1")
+        per_record_chars = min(per_record_chars, self.config.max_body_chars)
+        total_max_chars = min(total_max_chars, self.config.max_body_chars)
+
+        remaining_chars = total_max_chars
+        items: list[dict[str, Any]] = []
+        total_chars_returned = 0
+        budget_truncated = False
+
+        for raw_id in record_ids:
+            rid = str(raw_id or "").strip()
+            if not rid:
+                items.append(
+                    {
+                        "id": "",
+                        "ok": False,
+                        "error": MemoryServiceError("validation_failed", "Record ID must be non-empty").to_dict(),
+                    }
+                )
+                continue
+            if remaining_chars <= 0:
+                budget_truncated = True
+                items.append(
+                    {
+                        "id": rid,
+                        "ok": False,
+                        "error": MemoryServiceError(
+                            "validation_failed",
+                            "Aggregate total_max_chars budget exhausted for this batch",
+                        ).to_dict(),
+                    }
+                )
+                continue
+            allowed_chars = min(per_record_chars, remaining_chars)
+            try:
+                page = self.read_page(
+                    client=client,
+                    ctx=ctx,
+                    payload={"record_id": rid, "max_chars": allowed_chars},
+                    warnings=warnings,
+                )
+                body_len = len(str(page.get("body") or ""))
+                remaining_chars = max(0, remaining_chars - body_len)
+                total_chars_returned += body_len
+                if page.get("truncated"):
+                    budget_truncated = True
+                items.append({"id": rid, "ok": True, "data": page})
+            except MemoryServiceError as exc:
+                items.append({"id": rid, "ok": False, "error": exc.to_dict()})
+
+        return {
+            "results": items,
+            "requested_count": len(record_ids),
+            "succeeded_count": sum(1 for i in items if i["ok"]),
+            "total_chars": total_chars_returned,
+            "truncated": budget_truncated,
+        }
+
     def search_memory(
         self, *, client: ClientIdentity, ctx: dict[str, Any], payload: dict[str, Any], warnings: list[str]
     ) -> dict[str, Any]:
         query = str(payload.get("query") or "")
         kind = payload.get("kind")
+        project_id = payload.get("project_id")
+        if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
+            raise MemoryServiceError("validation_failed", "project_id must be a non-empty string when provided")
+        project_id = project_id.strip() if isinstance(project_id, str) else None
         include_archived = bool(payload.get("include_archived", False))
         limit = min(int(payload.get("limit", 20)), self.config.max_search_limit)
         if limit < 1:
@@ -684,13 +802,14 @@ class MemoryCore:
         effective_scopes = (
             intersect_scopes(ctx["allowed_scopes"], filter_scopes) if filter_scopes else ctx["allowed_scopes"]
         )
-        if not effective_scopes:
+        if not effective_scopes or not _project_accessible(self.index, project_id, effective_scopes):
             return {"results": [], "total": 0}
 
         rows = self.index.search_records(
             query=query,
             permitted_scopes=effective_scopes,
             kind=kind,
+            project_id=project_id,
             include_archived=include_archived,
             limit=limit,
         )
@@ -1762,6 +1881,13 @@ class MemoryCore:
                 if Path(r["file_path"]).is_file()
             ]
             relevant = self.index.list_records(kind="memory", scopes=[scope_id], include_archived=False)[:50]
+            # Recency bounds extraction context, never the source identity lookup.
+            by_id = {record["id"]: record for record in relevant}
+            for event in events:
+                for record in self.index.list_records_citing(event["id"]):
+                    if record["kind"] == "memory" and record["scope_id"] == scope_id and not record["metadata"].get("archived"):
+                        by_id[record["id"]] = record
+            relevant = list(by_id.values())
             result = self.provider.consolidate(
                 events=events,
                 relevant_memories=relevant,
@@ -1902,7 +2028,12 @@ class MemoryCore:
             },
         )
         if not sum_resp.get("ok"):
-            return None
+            error = sum_resp.get("error") or {}
+            raise MemoryServiceError(
+                "processing_failed",
+                "Handoff summary creation failed: " + str(error.get("code", "unknown_error")),
+                retryable=True,
+            )
 
         handoff_id = sum_resp["data"]["record_id"]
         # Re-read session fresh and link handoff_summary_id + processing_checkpoint
@@ -2063,11 +2194,21 @@ class MemoryCore:
             )
 
     _HANDLERS = {
+        "vault_list": vault_handler("list"),
+        "vault_read": vault_handler("read"),
+        "vault_write": vault_handler("write"),
+        "vault_mkdir": vault_handler("mkdir"),
+        "vault_move": vault_handler("move"),
+        "vault_copy": vault_handler("copy"),
+        "vault_remove": vault_handler("remove"),
+        "vault_rmdir": vault_handler("rmdir"),
         "start_session": start_session,
         "append_events": append_events,
         "end_session": end_session,
+        "catalog_page": catalog_page,
         "search_memory": search_memory,
         "read_page": read_page,
+        "read_records": read_records,
         "create_memory": create_memory,
         "update_memory": update_memory,
         "create_task": create_task,

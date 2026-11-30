@@ -576,7 +576,7 @@ Host-specific setup details (addresses, SSH aliases/key paths, host fingerprints
 | Policy & raw event reads via `read_page` | Implemented & verified | Strict canonical containment within `START-HERE.md` and `System/{Rules,Templates}/`, plus scoped `evt_*` |
 | Background worker + bounded PDF/text/OCR extraction (`pdftotext`/`pdfinfo`/`tesseract`) | Implemented (text extraction verified; live PDF/OCR untested in CI) | Started automatically by `ai-memory serve` and callable via `ai-memory run-worker` |
 | Gemini consolidation adapter (`GeminiConsolidationProvider`) | Partial (implemented, unconfigured) | Offline `StubConsolidationProvider` is active by default; Gemini requires verified credentials, quota, and scope external-processing approval |
-| Automated off-host backup & systemd reboot autostart | Planned | Not yet configured on deployment host |
+| Host snapshots, deployment-time off-host backup & systemd boot startup | Deployed (v1) | Daily host timer, verified Windows deployment snapshot, enabled service and user linger. Scheduled off-host replication and automatic retention remain pending; actual reboot not tested. |
 
 ### 20.2 Areas, scopes, and folders
 
@@ -586,3 +586,51 @@ Host-specific setup details (addresses, SSH aliases/key paths, host fingerprints
 
 
 
+
+
+## 21. Repeatable v1 deployment
+
+Run `./scripts/deploy-remote.ps1 -RemoteHost <ssh-alias>` in Windows PowerShell.
+The host must already have SSH access and the isolated virtual environment at
+`<remote-home>/Projects/ai-memory/.venv`. Override `-RemoteDir`, `-Prefix`, or
+`-DataRoot` for another layout. `-CheckOnly` tests without activating a service.
+
+The script uploads a SHA-256-verified bundle of local source, schemas, bootstrap,
+tests and scripts, installs declared runtime dependencies in the existing venv,
+and runs the complete Linux suite before stopping an existing service. It snapshots
+canonical data and SQLite, atomically switches a versioned `current` symlink under
+`<remote-home>/.local/share/ai-memory`, enables `ai-memory.service`, and checks health.
+Activation failures restore the previous source/unit; user data is never silently
+rolled back. Releases and deployment receipts identify uncommitted source by bundle
+hash, independently of the source checkout's Git commit. Previous releases are kept.
+
+The user service binds `127.0.0.1:8765`, uses mode-0077 creation, restarts on failure,
+and runs with linger enabled so a desktop login is not required. Reboot configuration
+and an actual machine reboot test are different; deployment does not reboot the host.
+Three non-forgetting profiles (`owner`, `work`, `personal`) keep tokens outside the
+vault in `<remote-home>/.config/ai-memory/clients/` (0600). Owner reads all scopes;
+work/personal include their own scope and shared. Launch `scripts/mcp_client.py`
+through SSH for newline-delimited MCP; it reads the selected token on Ghostshell and
+proxies the supervised HTTP service without copying bearer tokens to the client.
+
+```json
+{"command":"ssh","args":["-T","-o","BatchMode=yes","<ssh-alias>","<venv-python> <release-prefix>/current/scripts/mcp_client.py --profile owner"]}
+```
+
+The tested default remains the deterministic offline consolidation backend. It
+recognizes simple trying/evaluating activities, matches source-linked states by
+activity subject, and generates bounded transcript highlights. It is not a general
+semantic extractor. Harnesses maintain other sourced facts, decisions and tasks
+through the API. Gemini configuration/validation remains separate. Identity lookup
+is independent of the recent-50 context; facts/summaries do not cover state claims.
+Summary rejection enters normal retry/failure handling rather than completing a
+nonempty handoff. Capture coverage must accurately disclose missing transcript turns.
+
+Backup uses the cross-process write lock plus SQLite's backup API. It includes
+canonical records, config, schemas, journal and a consistent SQLite snapshot;
+Obsidian UI settings and runtime caches are excluded. Deployment verifies an isolated
+restore and copies a verified snapshot into a restricted Windows local-app-data
+folder outside the repository. Daily `ai-memory-backup.timer` snapshots stay on the
+host and are retained without automatic pruning. Scheduled off-host replication and
+long-term retention remain follow-up work; monitor disk use. A new-host restore
+also needs newly provisioned SSH/client credentials.

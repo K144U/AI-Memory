@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from .catalog import DEFAULT_CATALOG_PAGE_LIMIT, DEFAULT_OPEN_CONTEXT_MAX_BYTES
+from .catalog_service import _project_accessible, build_startup_catalog
 from .config import MemoryConfig
 from .frontmatter import parse_markdown
 from .ids import local_today_str, utc_now_iso
 from .index import MemoryIndex, scope_permitted
+from .scopes import AreaRegistry
 from .tasks import partition_daily_tasks
 
 
@@ -17,24 +20,50 @@ def build_bootstrap_packet(
     index: MemoryIndex,
     allowed_scopes: list[str],
     project_id: str | None = None,
+    areas_registry: AreaRegistry | None = None,
+    ctx: dict[str, Any] | None = None,
+    catalog_limit: int = DEFAULT_CATALOG_PAGE_LIMIT,
+    include_note_catalog: bool = False,
+    include_archived: bool = False,
+    max_bytes: int = DEFAULT_OPEN_CONTEXT_MAX_BYTES,
 ) -> dict[str, Any]:
     """
-    Assemble a compact, strictly scope-filtered bootstrap packet from permitted source records.
-    Never reads a mixed owner SUMMARY.md and attempts to redact it afterward.
+    Assemble a compact, strictly scope-filtered bootstrap packet + catalog from permitted source records.
+    Uses scope-first indexed SQL queries without materializing all full bodies or reading mixed owner summaries.
     """
-    permitted_memories = index.list_records(kind="memory", scopes=allowed_scopes, include_archived=False)
-    permitted_tasks = index.list_records(kind="task", scopes=allowed_scopes, include_archived=False)
-    permitted_projects = index.list_records(kind="project", scopes=allowed_scopes, include_archived=False)
-
-    if project_id:
-        project_memories = [m for m in permitted_memories if m.get("project_id") == project_id]
-        project_tasks = [t for t in permitted_tasks if t.get("project_id") == project_id]
-    else:
-        project_memories = permitted_memories
-        project_tasks = permitted_tasks
-
     today = local_today_str(config.timezone)
-    daily = partition_daily_tasks(project_tasks, today)
+    project_ok = _project_accessible(index, project_id, allowed_scopes)
+
+    if project_ok:
+        project_memories = index.query_catalog_records(
+            permitted_scopes=allowed_scopes,
+            project_id=project_id,
+            kinds=["memory"],
+            include_archived=False,
+            limit=15,
+        )
+        open_tasks = index.query_catalog_records(
+            permitted_scopes=allowed_scopes,
+            project_id=project_id,
+            kinds=["task"],
+            statuses=["inbox", "next", "in_progress", "blocked"],
+            include_archived=False,
+            limit=50,
+        )
+        permitted_projects = index.query_catalog_records(
+            permitted_scopes=allowed_scopes,
+            kinds=["project"],
+            include_archived=False,
+            limit=10,
+        )
+        if project_id:
+            permitted_projects = [p for p in permitted_projects if p["id"] == project_id]
+    else:
+        project_memories = []
+        open_tasks = []
+        permitted_projects = []
+
+    daily = partition_daily_tasks(open_tasks, today)
 
     profile_excerpt: str | None = None
     profile_path = config.vault_dir / "PROFILE.md"
@@ -47,16 +76,23 @@ def build_bootstrap_packet(
         except Exception:
             p_scope = "personal"
         if p_scope and scope_permitted(p_scope, allowed_scopes):
-            profile_excerpt = raw_profile[:2000]
+            profile_excerpt = raw_profile[:1200]
 
-    return {
+    packet: dict[str, Any] = {
         "introduction": (
-            "Portable AI Memory Service. Follow the mandatory_workflow and inline_rules below "
-            "before creating or updating records; full versioned references are readable via read_page."
+            "Portable AI Memory Service. Follow retrieval_workflow and mandatory_workflow below; "
+            "full versioned references are readable via read_page."
         ),
+        "retrieval_workflow": [
+            "1. Call open_context once at the start of the task and inspect its compact catalog.",
+            "2. Use catalog_page (cursor/filters/query) or search_memory for broader discovery.",
+            "3. Read full bodies only for selected relevant IDs via read_page or read_records.",
+            "4. Do not recursively call vault_list for routine context discovery.",
+            "5. Report when no matching record exists; an empty profile does not mean the vault is empty.",
+        ],
         "mandatory_workflow": [
             "1. Before writing any memory or task, call start_session and append_events with the FULL accessible user message verbatim (use speaker='user', never drop clauses).",
-            "2. Persist EVERY distinct item from the user message citing the captured evt_* ID in sources=[{'record_id': 'evt_...', 'quote': '...'}]:",
+            "2. Persist EVERY distinct item citing the captured evt_* ID in sources=[{'record_id': 'evt_...', 'quote': '...'}]:",
             "   - Temporary experiment or short-term activity -> create_memory(type='state', origin='explicit_user_statement'); never promote to a lasting preference.",
             "   - Actionable task or reminder -> create_task(origin='explicit_user_statement', status='next').",
             "   - Assistant suggestion -> proposal only (create_task with origin='assistant_proposal', proposal=true, status='inbox'); never mark as an accepted current decision.",
@@ -114,6 +150,23 @@ def build_bootstrap_packet(
             "System/Rules/TASKS.md",
         ],
     }
+
+    if ctx is not None:
+        build_startup_catalog(
+            config=config,
+            index=index,
+            areas_registry=areas_registry or AreaRegistry(config),
+            ctx=ctx,
+            allowed_scopes=allowed_scopes,
+            project_id=project_id,
+            catalog_limit=catalog_limit,
+            include_note_catalog=include_note_catalog,
+            include_archived=include_archived,
+            max_bytes=max_bytes,
+            outer_bootstrap=packet,
+        )
+
+    return packet
 
 
 def render_owner_summary_markdown(index: MemoryIndex) -> str:

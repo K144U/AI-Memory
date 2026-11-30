@@ -8,6 +8,7 @@ dist/
 build/
 
 # Local scratch, outputs, machine-specific host docs & secrets
+.vscode/
 work/
 outputs/
 *-Host-Setup.md

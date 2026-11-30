@@ -8,9 +8,9 @@ This vault is a user-owned, Obsidian-readable memory system shared across AI mod
 
 ## Entry Flow for Agents
 
-1. Call `open_context` first to receive your `context_id`, permitted scopes, `policy_version`, and a scope-filtered bootstrap packet.
-2. Call `start_session` with an accurate `capture_coverage` label (`full_accessible_transcript`, `partial_events`, or `summary_only`).
-3. Use `search_memory` and `read_page` to retrieve only what is relevant within your permitted scopes.
+1. Call `open_context` first to receive your `context_id`, permitted scopes, `policy_version`, and a compact scope-filtered bootstrap packet + `catalog` map.
+2. Use the `catalog`, `catalog_page`, and `search_memory` to discover relevant IDs, then fetch full bodies only for selected IDs via `read_page` or `read_records` (do not recursively call `vault_list` for routine discovery).
+3. Call `start_session` with an accurate `capture_coverage` label (`full_accessible_transcript`, `partial_events`, or `summary_only`) before persisting new facts, preferences, decisions, states, or tasks.
 4. Capture original events with `append_events`, and propose or apply managed updates via `create_memory`, `update_memory`, `create_task`, `update_task`, `ingest_document`, `archive_record`, or `forget_record`.
 5. Call `end_session` when wrapping up so consolidation can run cleanly.
 
