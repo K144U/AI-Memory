@@ -13,7 +13,7 @@ from ai_memory.core import MemoryCore
 from ai_memory.worker import BackgroundWorker
 
 REPO = Path(__file__).resolve().parents[1]
-SKILL_DIR = REPO / "skills" / "ai-memory-lstm"
+SKILL_DIR = REPO / "skills" / "mnemo"
 
 
 def _load_sync_helper():
@@ -44,7 +44,7 @@ def test_skill_package_structure_and_guardrails():
         assert path.is_file(), f"Missing skill asset: {path}"
 
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-    assert "name: ai-memory-lstm" in skill_md
+    assert "name: mnemo" in skill_md
     assert 'sync_mode: "manual"' in skill_md
     assert "Draft proposal" in skill_md
     assert "NEVER scan ~" in skill_md or "never scan" in skill_md.lower()

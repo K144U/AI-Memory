@@ -1,4 +1,4 @@
-# Portable AI Memory — Deployment & Agent Setup Guide
+# Mnemo (Portable AI Memory) — Deployment & Agent Setup Guide
 
 A self-hosted, user-owned, Obsidian-readable memory service shared across AI coding agents and harnesses (Codex, Antigravity, Claude Desktop, Cursor, etc.) over **MCP (Model Context Protocol)** and localhost HTTP.
 
@@ -245,8 +245,8 @@ export AI_MEMORY_GEMINI_ANSWER_KEY_FILE="$HOME/.config/ai-memory/gemini.key"  # 
 ### MCP Tool Profiles
 Set `AI_MEMORY_MCP_TOOL_PROFILE=everyday` to expose the 16 everyday retrieval/capture/sync tools in `tools/list`, or keep the default `full` (`admin`) profile exposing all 29 tools. Authorization is always enforced server-side regardless of profile.
 
-### Portable LSTM Skill (`skills/ai-memory-lstm/`)
-Copy or symlink `skills/ai-memory-lstm` into your harness's skills directory (e.g. `~/.gemini/config/skills/ai-memory-lstm` for Antigravity or `~/.agents/skills/ai-memory-lstm` for Codex/Cursor). See `skills/ai-memory-lstm/SKILL.md` and `skills/ai-memory-lstm/references/client-setup.md`. Local capture requires an explicit user-selected `memory_root` and defaults to `sync_mode: manual`.
+### Mnemo Portable Skill (`skills/mnemo/`)
+Copy or symlink `skills/mnemo` into your harness's skills directory (e.g. `~/.gemini/config/skills/mnemo` for Antigravity or `~/.agents/skills/mnemo` for Codex/Cursor). See `skills/mnemo/SKILL.md` and `skills/mnemo/references/client-setup.md`. Local capture defaults to `~/Documents/<domain>/` (never scanning unrelated sibling files in `~/Documents`) and `sync_mode: manual`, syncing cleanly with `ai-memory` via `sync_document` whenever MCP is available.
 
 ---
 

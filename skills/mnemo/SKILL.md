@@ -1,16 +1,17 @@
 ---
-name: ai-memory-lstm
+name: mnemo
 description: >-
-  Maintain a user-selected local LSTM-style Markdown memory folder (cell_state,
-  hidden_state, plans, monthly logs, forget_gate) during ongoing conversations and
-  idempotently sync only changed files into AI Memory via MCP `sync_document`.
-  Load when the user asks to track long-running personal/project context, maintain
-  LSTM-style local notes, or sync local memory files with AI Memory.
+  Mnemo — persistent cross-agent memory skill. Maintains structured local Markdown
+  memory folders under ~/Documents/<domain>/ (cell_state, hidden_state, plans,
+  monthly logs, forget_gate) and idempotently syncs changed files into the
+  ai-memory MCP server via sync_document. Load when the user asks to use Mnemo,
+  track long-running personal/project context, maintain local domain memory notes,
+  or sync conversation context across AI agents and machines.
 ---
 
-# AI Memory LSTM Skill (Local Capture & Idempotent MCP Sync)
+# Mnemo — Persistent Cross-Agent Memory Skill
 
-Maintain a human-readable, local LSTM-style Markdown memory folder and synchronize changed files into a scoped **AI Memory** MCP server without duplicating records, overwriting user text, or leaking secrets.
+Maintain a human-readable, local structured Markdown memory folder under `~/Documents/<domain>/` and synchronize changed files into your scoped **Mnemo (`ai-memory`)** MCP server without duplicating records, overwriting user text, or leaking secrets.
 
 ## Settings Contract
 

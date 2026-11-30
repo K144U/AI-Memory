@@ -1,6 +1,6 @@
-# Portable AI Memory (`ai-memory`)
+# Mnemo (`ai-memory`)
 
-A self-hosted, user-owned, Obsidian-readable memory service that lets AI coding agents and harnesses (Antigravity, Codex, Claude Desktop, Cursor, etc.) share durable project and personal context across machines over **MCP (Model Context Protocol)** and localhost HTTP.
+**Mnemo** is a self-hosted, user-owned, Obsidian-readable persistent memory service (`ai-memory` package & MCP server) that lets AI coding agents and harnesses (Antigravity, Codex, Claude Desktop, Cursor, etc.) share durable project and personal context across machines over **MCP (Model Context Protocol)** and localhost HTTP.
 
 > **Related Docs:** For step-by-step installation and remote host setup, see [DEPLOYMENT-GUIDE.md](./DEPLOYMENT-GUIDE.md). For architecture decisions, see [docs/ADR-001-retrieval-and-lstm-skill.md](./docs/ADR-001-retrieval-and-lstm-skill.md) and [AI-Memory-System-Design.md](./AI-Memory-System-Design.md).
 
@@ -153,7 +153,7 @@ sequenceDiagram
 - **Bounded Document Reads (`read_document`):** Reads cached extracted pages by `doc_*` ID (never accepts filesystem paths) with 1-based pagination, `max_chars` clamping (`8,000` default / `20,000` max), UTF-8 byte bounds, and revision/context-bound continuation cursors (`dcur_*`). Pending/failed extractions return structured status errors without leaking raw attachment bytes.
 - **Deterministic Ranking & Context-Bound Cursors:** Baseline browse uses an 8-bucket priority order; query search blends normalized BM25 (`0.50`), project match (`0.20`), kind/status (`0.15`), type-specific freshness decay (`0.10`), and permitted relations (`0.05`). Opaque `cur_*` and `dcur_*` tokens validate against `(version, context_id, client_id, scope_hash, filter_hash, expires_at)`.
 - **Privacy-Safe Operational Telemetry (`operation_metrics`, `usage_metrics`):** Every dispatched call records a metadata-only metric row (latency, request/response bytes, labeled approximate UTF-8/4 response tokens, truncation, outcome, and exact provider `usageMetadata` counters when supplied) with zero user content. Owner-only `usage_metrics` returns aggregate stats and supports daily retention compaction.
-- **Portable LSTM Skill & Idempotent Sync (`skills/ai-memory-lstm/`, `sync_document`):** Maintains a user-selected local LSTM Markdown folder (`cell_state.md`, `hidden_state.md`, `plans/*.md`, append-only `logs/YYYY-MM.md`, `forget_gate.md`, `.ai-memory-sync.json`) with `sync_mode: manual` default and idempotent `(scope_id, source_key)` upserts via `sync_document` (unchanged hash is a no-op; updates preserve revision snapshots + historical attachment copies and invalidate extraction caches).
+- **Mnemo Portable Skill & Idempotent Sync (`skills/mnemo/`, `sync_document`):** Maintains structured local Markdown domain folders under `~/Documents/<domain>/` (`cell_state.md`, `hidden_state.md`, `plans/*.md`, append-only `logs/YYYY-MM.md`, `forget_gate.md`, `.ai-memory-sync.json`) with `sync_mode: manual` default and idempotent `(scope_id, source_key)` upserts via `sync_document` (unchanged hash is a no-op; updates preserve revision snapshots + historical attachment copies and invalidate extraction caches).
 
 ---
 
@@ -289,7 +289,7 @@ AI-Memory/
 │   └── web/                    # Dark-theme browser Vault TUI (index.html, app.js, style.css)
 ├── docs/
 │   └── ADR-001-retrieval-and-lstm-skill.md
-├── skills/ai-memory-lstm/      # Portable LSTM memory skill (SKILL.md, references/, templates/, scripts/sync_manifest.py)
+├── skills/mnemo/               # Mnemo portable memory skill (SKILL.md, references/, templates/, scripts/sync_manifest.py)
 ├── schemas/                    # 6 JSON Schemas (document, event, memory, project, session, task)
 ├── bootstrap/                  # Default vault rules, templates, PROFILE.md, START-HERE.md, indexes
 ├── scripts/
@@ -362,27 +362,27 @@ For dedicated Linux hosts running `ai-memory.service` on `127.0.0.1:8765` (with 
 }
 ```
 
-### Using the `ai-memory-lstm` Skill & Syncing Chats
+### Using the `mnemo` Skill & Syncing Chats
 
-`skills/ai-memory-lstm/` is a portable skill that maintains a user-selected local LSTM-style Markdown folder (`cell_state.md`, `hidden_state.md`, `plans/*.md`, `logs/YYYY-MM.md`, `archive/forget_gate.md`) and syncs only changed files to `ai-memory` via `sync_document`.
+`skills/mnemo/` (**Mnemo**) is a portable agent skill that maintains structured local Markdown domain folders under `~/Documents/<domain>/` (`cell_state.md`, `hidden_state.md`, `plans/*.md`, `logs/YYYY-MM.md`, `archive/forget_gate.md`) and syncs only changed files to `ai-memory` via `sync_document` whenever MCP is available.
 
 #### 1. Install the Skill (Symlink So It Stays Updated With Git)
 - **Antigravity (all workspaces on this machine):**
   ```bash
   mkdir -p ~/.gemini/config/skills
-  ln -sfn /path/to/AI-Memory/skills/ai-memory-lstm ~/.gemini/config/skills/ai-memory-lstm
+  ln -sfn /path/to/AI-Memory/skills/mnemo ~/.gemini/config/skills/mnemo
   ```
 - **Codex CLI / Cursor:**
   ```bash
   mkdir -p ~/.agents/skills
-  ln -sfn /path/to/AI-Memory/skills/ai-memory-lstm ~/.agents/skills/ai-memory-lstm
+  ln -sfn /path/to/AI-Memory/skills/mnemo ~/.agents/skills/mnemo
   ```
 
 #### 2. Sync Any Chat to Your Memory Host (`ghostshell`)
 - **Direct chat sync (memories & tasks via MCP):**
   > Use the `ai-memory` MCP to save our key facts, decisions, state, and tasks from this chat under the `personal` (or `work` / `shared`) scope. Follow `open_context` → `start_session` → `append_events` → `create_memory`/`create_task` → `end_session`.
-- **LSTM folder + incremental file sync (with `ai-memory-lstm` installed):**
-  > Use the `ai-memory-lstm` skill with `memory_root: ~/Documents`, `domain: fitness-agent` *(or `career-agent`, etc.)*, `scope_id: personal`, `sync_mode: manual`. Save all LSTM documents under `~/Documents/<domain>/` on this machine (without scanning unrelated files in `~/Documents`), and sync changed files to `ai-memory` via `sync_document` whenever MCP is available.
+- **Mnemo local folder + incremental file sync (with `mnemo` installed):**
+  > Use the `mnemo` skill with `memory_root: ~/Documents`, `domain: fitness-agent` *(or `career-agent`, etc.)*, `scope_id: personal`, `sync_mode: manual`. Save all domain memory documents under `~/Documents/<domain>/` on this machine (without scanning unrelated files in `~/Documents`), and sync changed files to `ai-memory` via `sync_document` whenever MCP is available.
 - **Read it back from another agent or machine:**
   > Use `ai-memory`. Call `open_context`, then use `answer_memory` to summarize my current `<domain>` plan, goals, and recent progress with citations.
 

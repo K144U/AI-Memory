@@ -1,4 +1,4 @@
-"""Pure-stdlib manifest, hashing, diffing, and sync_document payload builder for ai-memory-lstm.
+"""Pure-stdlib manifest, hashing, diffing, and sync_document payload builder for Mnemo (`skills/mnemo`).
 
 Contains zero secrets or network calls. Strictly operates within a user-selected
 `<memory_root>/<domain>/` directory; never scans outside the configured domain root

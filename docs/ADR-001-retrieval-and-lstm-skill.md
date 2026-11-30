@@ -26,8 +26,8 @@ Agents connecting to `ai-memory` previously received an expanded startup bootstr
    - All dispatched calls record a metadata-only `OperationMetric` row in SQLite (`operation_metrics`) with zero user content (no queries, answers, titles, snippets, quotes, or secrets).
    - `usage_metrics` is owner/admin-only (requires wildcard `"*"` scope) and returns aggregates only (counts, p50/p95 latency, bytes, labeled approximate response tokens, exact provider usage tokens, truncation/error rates).
 
-5. **User-Selected Local LSTM Memory & Idempotent `sync_document` (`WP5`):**
-   - The portable skill (`skills/ai-memory-lstm/`) requires a user-selected `memory_root` (never auto-scans `~` or `~/Documents`) and defaults to `sync_mode: "manual"` until the user explicitly opts a domain/scope into `auto_on_checkpoint`.
+5. **Mnemo Portable Memory Skill & Idempotent `sync_document` (`WP5`):**
+   - The portable skill (`skills/mnemo/`) stores each domain under `~/Documents/<domain>/` by default (strictly scoped to that domain folder — never scanning unrelated files in `~` or `~/Documents`) and defaults to `sync_mode: "manual"` until the user explicitly opts a domain/scope into `auto_on_checkpoint`.
    - `sync_document` provides stable `(scope_id, source_key)` upsert semantics with server-side SHA-256 verification, unchanged no-op detection, revision preservation + cache invalidation on updates, and optional `if_match_revision` optimistic conflict checking.
    - Raw user events remain immutable; LSTM files and remote document records are derived artifacts.
 

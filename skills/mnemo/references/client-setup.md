@@ -5,11 +5,11 @@ The memory rules in `SKILL.md` are platform-neutral. Use the platform-specific s
 ## 1. Install the Skill
 
 ### Antigravity (Global or Workspace)
-- **Global (all projects):** Copy or symlink `skills/ai-memory-lstm` into `~/.gemini/config/skills/ai-memory-lstm`.
-- **Workspace-only:** Copy or symlink `skills/ai-memory-lstm` into `<repo>/.agents/skills/ai-memory-lstm`.
+- **Global (all projects):** Copy or symlink `skills/mnemo` into `~/.gemini/config/skills/mnemo`.
+- **Workspace-only:** Copy or symlink `skills/mnemo` into `<repo>/.agents/skills/mnemo`.
 
 ### Codex CLI / Cursor
-- Copy or symlink `skills/ai-memory-lstm` into `~/.agents/skills/ai-memory-lstm` (or `<repo>/.agents/skills/ai-memory-lstm`).
+- Copy or symlink `skills/mnemo` into `~/.agents/skills/mnemo` (or `<repo>/.agents/skills/mnemo`).
 
 ### Claude Desktop / Other MCP Clients
 - Include the instructions from `SKILL.md` in your project instructions / custom system prompt and connect the `ai-memory` MCP server.
