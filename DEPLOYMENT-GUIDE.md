@@ -50,10 +50,10 @@ export AI_MEMORY_HOME="$HOME/memory-home"
 export AI_MEMORY_TIMEZONE="Asia/Kolkata"   # Set your IANA timezone
 
 # Initialize vault, schemas, and default areas (Shared, Work, Personal)
-ai-memory init --data-root "$AI_MEMORY_HOME"
+ai-memory init-vault --data-root "$AI_MEMORY_HOME"
 
 # Create scoped client tokens (store each printed token securely; it is shown once)
-ai-memory create-token --data-root "$AI_MEMORY_HOME" --label owner --scopes "*" --can-forget
+ai-memory create-token --data-root "$AI_MEMORY_HOME" --label owner --scopes "*" --allow-forget
 ai-memory create-token --data-root "$AI_MEMORY_HOME" --label work --scopes shared,work
 ai-memory create-token --data-root "$AI_MEMORY_HOME" --label personal --scopes shared,personal
 ```
@@ -203,19 +203,50 @@ If the service is running locally on `127.0.0.1:8765`:
 
 ---
 
-## 6. Agent Operating Contract (Two-Stage Retrieval + Session Lifecycle)
+## 6. Agent Operating Contract (Compact Startup, Grounded Answers & Sourced Writes)
 
 All connected agents should follow this protocol:
 
-1. **Startup map (`open_context`)**: Call `open_context(purpose=...)` first. It returns `context_id`, permitted scopes, inline operating rules, and a compact, byte-budgeted `bootstrap.catalog` (counts, areas, `key_records`, paginated `entries`, and `next_cursor`).
-2. **Targeted discovery (`catalog_page` / `search_memory`)**: If you need more entries or want to filter by `project_id`, `area`, `kinds`, `statuses`, or lexical `query`, call `catalog_page` or `search_memory`. Do **not** recursively call `vault_list` for routine discovery.
-3. **Selective full reads (`read_page` / `read_records`)**: Fetch full Markdown bodies only for selected relevant IDs (up to 10 IDs in one `read_records` batch).
+1. **Compact startup map (`open_context`)**: Call `open_context(purpose=...)` first. It defaults to `detail_level="compact"` (`bootstrap_version: 2`, `<= 8,000` bytes, `current_focus`, bounded tasks, and up to 8 catalog entries + `next_cursor`). Pass `detail_level="expanded"` only when legacy startup density (`30` entries / `16,000` bytes, `recent_memories`, `profile_excerpt`) is needed.
+2. **Local-first answers & discovery (`answer_memory` / `catalog_page` / `search_memory`)**: Call `answer_memory(context_id, query)` for concise, cited answers over authorized scopes (defaults to zero-network `provider="local"`). Use `catalog_page` or `search_memory` for broader discovery. Do **not** recursively call `vault_list` for routine discovery.
+3. **Selective full reads (`read_page` / `read_records` / `read_document`)**: Fetch full Markdown bodies only for selected relevant IDs (up to 10 IDs in one `read_records` batch) and use `read_document(document_id, page/cursor, max_chars)` for bounded extracted document text.
 4. **Sourced writes (`start_session` -> `append_events` -> `create_*`/`update_*` -> `end_session`)**:
    - Start a session and append the verbatim user message (`speaker: "user"`).
    - Cite the returned `evt_*` ID in `sources` on every `create_memory` / `create_task`.
    - Use `type: "state"` for temporary experiments/activities, never lasting `preference`.
    - Pass a unique `idempotency_key` on every mutating call.
    - Always call `end_session(session_id=...)` to close the session and run consolidation.
+5. **Idempotent local Markdown sync (`sync_document`)**: For local LSTM-style Markdown folders, use `sync_document` keyed by stable `(scope_id, source_key)` with `idempotency_key="sync:<source_key>:<sha256>"` so unchanged files are no-ops and edits preserve revision history.
+
+---
+
+## 6.1 Optional Query Answering, Telemetry, Tool Profiles & LSTM Skill
+
+### Optional Gemini Query Answering (Disabled by Default)
+`answer_memory` defaults to `provider="local"` (zero network calls). To opt specific non-wildcard scopes into `provider="gemini"`, configure these environment variables separately from consolidation (`AI_MEMORY_EXTERNAL_SCOPES` is **never** reused):
+
+```bash
+export AI_MEMORY_GEMINI_ANSWER_SCOPES="shared"                  # Explicit non-wildcard scopes only; defaults empty
+export AI_MEMORY_GEMINI_ANSWER_MODEL="gemini-2.5-flash"         # Explicit model ID
+export AI_MEMORY_GEMINI_ANSWER_KEY_FILE="$HOME/.config/ai-memory/gemini.key"  # chmod 600, outside data_root & repo
+```
+
+- Every selected evidence chunk's `scope_id` is checked against `AI_MEMORY_GEMINI_ANSWER_SCOPES` before any external call; unapproved scopes fail closed (`external_processing_not_allowed`).
+- Any transport error or citation-validation failure automatically falls back to the local extractive answer without leaking secrets.
+
+### Privacy-Safe Telemetry & Synthetic Benchmark
+- All dispatched calls record metadata-only rows in SQLite `operation_metrics` (no query text, answers, titles, snippets, or secrets). Retention defaults to 30 days (`AI_MEMORY_METRICS_RETENTION_DAYS`).
+- Owner clients (`"*"` scope) can inspect aggregates and trigger compaction via `usage_metrics(context_id, interval="day", run_compaction=true)`.
+- Compare retrieval profile sizes and latencies on synthetic data without touching personal memory:
+  ```bash
+  python scripts/benchmark_retrieval.py
+  ```
+
+### MCP Tool Profiles
+Set `AI_MEMORY_MCP_TOOL_PROFILE=everyday` to expose the 16 everyday retrieval/capture/sync tools in `tools/list`, or keep the default `full` (`admin`) profile exposing all 29 tools. Authorization is always enforced server-side regardless of profile.
+
+### Portable LSTM Skill (`skills/ai-memory-lstm/`)
+Copy or symlink `skills/ai-memory-lstm` into your harness's skills directory (e.g. `~/.gemini/config/skills/ai-memory-lstm` for Antigravity or `~/.agents/skills/ai-memory-lstm` for Codex/Cursor). See `skills/ai-memory-lstm/SKILL.md` and `skills/ai-memory-lstm/references/client-setup.md`. Local capture requires an explicit user-selected `memory_root` and defaults to `sync_mode: manual`.
 
 ---
 

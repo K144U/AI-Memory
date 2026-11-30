@@ -113,6 +113,19 @@ def _baseline_sort_key(row: dict[str, Any]) -> tuple[int, str, str]:
     return (baseline_rank_bucket(row), _invert_iso_for_desc(row.get("updated_at", "")), row["id"])
 
 
+def _converge_measured_bytes(measure_target: dict[str, Any], catalog_obj: dict[str, Any]) -> int:
+    """Converge budget.serialized_bytes and diagnostics.response_bytes to exact UTF-8 payload length."""
+    actual_bytes = serialized_utf8_bytes(measure_target)
+    for _ in range(4):
+        catalog_obj["budget"]["serialized_bytes"] = actual_bytes
+        catalog_obj["diagnostics"]["response_bytes"] = actual_bytes
+        new_bytes = serialized_utf8_bytes(measure_target)
+        if new_bytes == actual_bytes:
+            break
+        actual_bytes = new_bytes
+    return actual_bytes
+
+
 def build_startup_catalog(
     *,
     config: MemoryConfig,
@@ -121,6 +134,7 @@ def build_startup_catalog(
     ctx: dict[str, Any],
     allowed_scopes: list[str],
     project_id: str | None = None,
+    detail_level: str = "compact",
     catalog_limit: int = DEFAULT_CATALOG_PAGE_LIMIT,
     include_note_catalog: bool = False,
     include_archived: bool = False,
@@ -158,13 +172,13 @@ def build_startup_catalog(
                 response_bytes=0,
                 truncated=False,
                 cursor_present=False,
+                detail_level=detail_level,
             ).to_dict(),
         }
+        measure_target = outer_bootstrap if outer_bootstrap is not None else catalog
         if outer_bootstrap is not None:
             outer_bootstrap["catalog"] = catalog
-        total_b = serialized_utf8_bytes(outer_bootstrap if outer_bootstrap is not None else catalog)
-        catalog["budget"]["serialized_bytes"] = total_b
-        catalog["diagnostics"]["response_bytes"] = total_b
+        _converge_measured_bytes(measure_target, catalog)
         return catalog
 
     counts = index.catalog_counts(
@@ -212,28 +226,33 @@ def build_startup_catalog(
     all_candidates = candidate_records + candidate_notes
     candidate_count = len(all_candidates)
 
-    # Select key_records ranked by purpose (Section 8.1)
+    # Select key_records ranked by purpose (Section 8.1); use tighter caps in compact mode
+    state_cap = 3 if detail_level == "compact" else KEY_CAP_STATES
+    decision_cap = 3 if detail_level == "compact" else KEY_CAP_DECISIONS
+    task_cap = 5 if detail_level == "compact" else KEY_CAP_TASKS
+    project_cap = 3 if detail_level == "compact" else KEY_CAP_PROJECTS
+
     states = [
         r for r in candidate_records if r["kind"] == "memory" and r["record_type"] == "state" and r["status"] == "current"
     ]
     states.sort(key=lambda r: (_invert_iso_for_desc(r["updated_at"]), r["id"]))
-    key_states = states[:KEY_CAP_STATES]
+    key_states = states[:state_cap]
 
     decisions = [
         r for r in candidate_records if r["kind"] == "memory" and r["record_type"] == "decision" and r["status"] == "current"
     ]
     decisions.sort(key=lambda r: (_invert_iso_for_desc(r["updated_at"]), r["id"]))
-    key_decisions = decisions[:KEY_CAP_DECISIONS]
+    key_decisions = decisions[:decision_cap]
 
     open_tasks = [
         r for r in candidate_records if r["kind"] == "task" and r["status"] not in ("done", "cancelled")
     ]
     open_tasks.sort(key=lambda r: task_urgency_sort_key(r, today))
-    key_tasks = open_tasks[:KEY_CAP_TASKS]
+    key_tasks = open_tasks[:task_cap]
 
     projects = [r for r in candidate_records if r["kind"] == "project"]
     projects.sort(key=lambda r: (_invert_iso_for_desc(r["updated_at"]), r["id"]))
-    key_projects = projects[:KEY_CAP_PROJECTS]
+    key_projects = projects[:project_cap]
 
     key_rows = key_states + key_decisions + key_tasks + key_projects
     key_ids = {r["id"] for r in key_rows}
@@ -286,8 +305,20 @@ def build_startup_catalog(
         outer_bootstrap["catalog"] = catalog_obj
 
     # Fit remaining entries within both clamped_limit and UTF-8 byte budget
-    # Reserve 360 bytes for cursor ID + diagnostics fields
-    effective_budget = max(1_024, clamped_max_bytes - 360)
+    # Reserve 420 bytes for cursor ID + diagnostics + detail_level fields
+    effective_budget = max(1_024, clamped_max_bytes - 420)
+    truncated_key_records = False
+    while catalog_obj["key_records"] and serialized_utf8_bytes(measure_target) > effective_budget:
+        catalog_obj["key_records"].pop()
+        truncated_key_records = True
+    if truncated_key_records:
+        key_ids = {e["id"] for e in catalog_obj["key_records"]}
+        remaining_rows = [r for r in all_candidates if r["id"] not in key_ids]
+        remaining_rows.sort(key=_baseline_sort_key)
+        remaining_entries = [
+            _row_to_catalog_entry(r, relations_map=relations_map) for r in remaining_rows[: clamped_limit + 1]
+        ]
+
     final_bytes, truncated_by_budget = fit_entries_to_budget(
         base_envelope=measure_target,
         entries=remaining_entries,
@@ -295,6 +326,7 @@ def build_startup_catalog(
         max_entries=clamped_limit,
         entries_target=catalog_obj["entries"],
     )
+    truncated_by_budget = truncated_by_budget or truncated_key_records
 
     returned_entries_count = len(catalog_obj["entries"])
     has_more = returned_entries_count < len(remaining_rows)
@@ -363,19 +395,19 @@ def build_startup_catalog(
         elapsed_ms=elapsed_ms,
         candidate_count=candidate_count,
         permitted_candidate_count=candidate_count,
-        returned_count=len(key_entries) + returned_entries_count,
+        returned_count=len(catalog_obj["key_records"]) + returned_entries_count,
         response_bytes=0,
         truncated=truncated_by_budget or has_more,
         cursor_present=next_cursor is not None,
+        detail_level=detail_level,
     ).to_dict()
     catalog_obj["diagnostics"] = diag
-    actual_bytes = serialized_utf8_bytes(measure_target)
     catalog_obj["budget"] = {
         "max_bytes": clamped_max_bytes,
-        "serialized_bytes": actual_bytes,
+        "serialized_bytes": 0,
         "truncated": truncated_by_budget or has_more,
     }
-    catalog_obj["diagnostics"]["response_bytes"] = actual_bytes
+    _converge_measured_bytes(measure_target, catalog_obj)
     return catalog_obj
 
 

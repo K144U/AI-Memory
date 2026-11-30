@@ -17,8 +17,13 @@ from .ids import canonical_json_bytes, utc_now
 CATALOG_VERSION = 1
 CATALOG_SCHEMA_VERSION = "1"
 EXCERPT_VERSION = "1"
+BOOTSTRAP_VERSION = 2
 
 DESCRIPTION_MAX_CHARS = 240
+CURRENT_FOCUS_DESC_MAX_CHARS = 160
+CURRENT_FOCUS_MAX_ITEMS = 3
+COMPACT_OPEN_CONTEXT_MAX_BYTES = 8_000
+COMPACT_CATALOG_PAGE_LIMIT = 8
 DEFAULT_OPEN_CONTEXT_MAX_BYTES = 16_000
 HARD_OPEN_CONTEXT_MAX_BYTES = 24_000
 DEFAULT_CATALOG_PAGE_LIMIT = 30
@@ -179,9 +184,10 @@ class CatalogDiagnostics:
     response_bytes: int
     truncated: bool
     cursor_present: bool
+    detail_level: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "operation": self.operation,
             "elapsed_ms": round(self.elapsed_ms, 3),
             "candidate_count": self.candidate_count,
@@ -191,6 +197,9 @@ class CatalogDiagnostics:
             "truncated": self.truncated,
             "cursor_present": self.cursor_present,
         }
+        if self.detail_level is not None:
+            out["detail_level"] = self.detail_level
+        return out
 
 
 def truncate_unicode(text: str, max_chars: int = DESCRIPTION_MAX_CHARS) -> tuple[str, bool]:

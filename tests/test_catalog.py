@@ -581,6 +581,67 @@ def test_scale_1000_records_query_plan_and_latency(env):
     res = _open(core, work)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     cat = res["bootstrap"]["catalog"]
-    assert cat["budget"]["serialized_bytes"] <= 16_000
+    assert cat["budget"]["serialized_bytes"] <= 8_000
     assert cat["page"]["has_more"] is True
     assert elapsed_ms < 500.0, f"open_context took too long: {elapsed_ms:.1f}ms"
+
+
+def test_compact_vs_expanded_open_context_and_exact_byte_measurement(env):
+    """WP1 acceptance: compact defaults (<=8 KiB, v2, current_focus, bounded tasks), expanded rollback, exact bytes."""
+    core, owner, work = env["core"], env["owner"], env["work"]
+    ctx_id = _open(core, owner)["context_id"]
+
+    # Populate across scopes so we verify compact caps and scope isolation
+    for i in range(6):
+        _add_memory(core, owner, ctx_id, "shared", "state", f"State {i}", f"Current state detail {i} " + ("w" * 200))
+        _add_memory(core, owner, ctx_id, "personal", "decision", f"Private Decision {i}", f"SECRET_PRIV_DEC_{i}")
+        _add_task(core, owner, ctx_id, "work", f"Work Task {i}", status="in_progress", priority="high")
+        _add_project_file(core, f"prj_w{i:02d}", "work", f"Work Project {i}", f"Work project description {i}")
+
+    # Invalid detail_level rejected with stable error code
+    bad = core.dispatch(client=owner, operation="open_context", payload={"purpose": "bad", "detail_level": "verbose"})
+    assert not bad["ok"]
+    assert bad["error"]["code"] == "invalid_detail_level"
+
+    # Default compact mode
+    compact = _open(core, work)
+    assert compact["bootstrap_mode"] == "compact"
+    boot = compact["bootstrap"]
+    assert boot["bootstrap_version"] == 2
+    assert boot["bootstrap_mode"] == "compact"
+    assert boot["recent_memories"] == []
+    assert boot["profile_excerpt"] is None
+    assert len(boot["current_focus"]) <= 3
+    for cf in boot["current_focus"]:
+        assert len(cf["short_description"]) <= 160
+        assert cf["scope_id"] in ("shared", "work")
+    assert len(boot["active_projects"]) <= 3
+    for bucket_items in boot["daily_tasks"].values():
+        assert len(bucket_items) <= 3
+    cat = boot["catalog"]
+    assert cat["diagnostics"]["detail_level"] == "compact"
+    assert cat["budget"]["max_bytes"] == 8_000
+    assert cat["budget"]["serialized_bytes"] <= 8_000
+    # Exact serialized byte measurement check
+    measured = len(json.dumps(boot, ensure_ascii=False).encode("utf-8"))
+    assert cat["budget"]["serialized_bytes"] == measured
+    assert cat["diagnostics"]["response_bytes"] == measured
+    # Zero cross-scope leakage in current_focus/tasks/projects/catalog
+    assert "SECRET_PRIV_DEC_" not in json.dumps(compact)
+
+    # Expanded mode rollback reproduces legacy caps
+    expanded = _open(core, owner, detail_level="expanded")
+    assert expanded["bootstrap_mode"] == "expanded"
+    eboot = expanded["bootstrap"]
+    assert eboot["bootstrap_mode"] == "expanded"
+    assert len(eboot["recent_memories"]) > 0
+    assert eboot["profile_excerpt"] is not None
+    assert len(eboot["active_projects"]) == 6
+    assert len(eboot["daily_tasks"]["in_progress"]) == 6
+    assert eboot["catalog"]["budget"]["max_bytes"] == 16_000
+    assert eboot["catalog"]["diagnostics"]["detail_level"] == "expanded"
+
+    # Explicit larger catalog_limit/max_bytes override honored within server hard bounds
+    override = _open(core, owner, detail_level="compact", catalog_limit=20, max_bytes=20_000)
+    assert override["bootstrap"]["catalog"]["budget"]["max_bytes"] == 20_000
+    assert override["bootstrap"]["catalog"]["page"]["limit"] == 20

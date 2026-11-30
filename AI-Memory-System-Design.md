@@ -634,3 +634,19 @@ folder outside the repository. Daily `ai-memory-backup.timer` snapshots stay on 
 host and are retained without automatic pruning. Scheduled off-host replication and
 long-term retention remain follow-up work; monitor disk use. A new-host restore
 also needs newly provisioned SSH/client credentials.
+
+
+---
+
+## Addendum: Compact Retrieval, Query Answering, Telemetry & LSTM Sync Contracts (WP0–WP6)
+
+The following production extensions are implemented alongside the core design above (see also `docs/ADR-001-retrieval-and-lstm-skill.md`):
+
+| Package | Implemented Contract | Key Files |
+| :--- | :--- | :--- |
+| **WP0 — Decisions & Errors** | Compact-by-default startup, local-first answering, empty-by-default `AI_MEMORY_GEMINI_ANSWER_SCOPES`, manual-by-default skill sync, and 12 standardized error codes (`invalid_detail_level`, `invalid_query`, `document_processing`, `document_extraction_failed`, `document_cursor_invalid`, `answer_provider_unavailable`, `external_processing_not_allowed`, `answer_validation_failed`, `source_key_invalid`, `document_hash_mismatch`, `document_revision_conflict`, `metrics_forbidden`). | `docs/ADR-001-retrieval-and-lstm-skill.md`, `src/ai_memory/errors.py`, `src/ai_memory/config.py` |
+| **WP1 — Compact `open_context`** | `detail_level` (`"compact"` default, `"expanded"` rollback), `bootstrap_version: 2`, `current_focus` (<=3 state/decision records, 160-char cap), compact defaults (`8` entries / `8,000` UTF-8 bytes exact measured budget), `recent_memories: []` and omitted `profile_excerpt` in compact mode. | `src/ai_memory/views.py`, `src/ai_memory/catalog.py`, `src/ai_memory/catalog_service.py`, `src/ai_memory/core.py` |
+| **WP2 — Bounded `read_document`** | Read-only MCP tool reading cached extracted pages by `doc_*` ID (never accepts paths), 1-based pagination, `max_chars` clamp (`8,000` default / `20,000` max), UTF-8 byte cap, context/revision-bound `dcur_*` cursors, retryable `document_processing` on pending status, and `document_extraction_failed` on failed/skipped status. | `src/ai_memory/documents.py`, `src/ai_memory/core.py`, `src/ai_memory/mcp_server.py` |
+| **WP3 — `answer_memory`** | Distinct `AnswerProvider` protocol (`LocalExtractiveAnswerProvider` default zero-network + optional `GeminiAnswerProvider` gated strictly by `AI_MEMORY_GEMINI_ANSWER_SCOPES`). Local SQLite FTS5 selects bounded evidence first; every chunk scope is verified before calling Gemini; every citation ID/page/revision/verbatim quote is verified with automatic fallback to local extractive answer on error or validation failure. | `src/ai_memory/answering.py`, `src/ai_memory/provider_config.py`, `src/ai_memory/index.py`, `src/ai_memory/core.py` |
+| **WP4 — Telemetry & Profiles** | Content-free `operation_metrics` + `operation_metrics_daily` SQLite tables wrapping every `MemoryCore.dispatch` call (latency, request/response bytes, labeled approximate `utf8_bytes/4` response tokens, actual Gemini `usageMetadata` counters, outcome, truncation). Failure-isolated recording; owner-only `usage_metrics` aggregate & retention compaction tool; `AI_MEMORY_MCP_TOOL_PROFILE` (`full` \| `admin` \| `everyday`); synthetic benchmark (`scripts/benchmark_retrieval.py`). | `src/ai_memory/index.py`, `src/ai_memory/core.py`, `src/ai_memory/mcp_server.py`, `scripts/benchmark_retrieval.py` |
+| **WP5 — Portable LSTM Skill & `sync_document`** | Platform-neutral `skills/ai-memory-lstm/` package (`SKILL.md`, 4 references, 5 templates, pure-stdlib `scripts/sync_manifest.py`) paired with server-side `sync_document` keyed by `(scope_id, source_key)` with SHA-256 verification, unchanged no-op, revision & historical attachment preservation, extraction cache invalidation, `if_match_revision` conflict detection, and complete cleanup on `forget_record`. | `skills/ai-memory-lstm/**`, `schemas/document.schema.json`, `src/ai_memory/documents.py`, `src/ai_memory/core.py` |

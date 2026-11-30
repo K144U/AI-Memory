@@ -4,26 +4,52 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import shutil
+import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .access import AccessPolicy, ClientIdentity, intersect_scopes, require_scope
+from .answering import (
+    AnswerProvider,
+    AnswerResult,
+    EvidenceChunk,
+    GeminiAnswerProvider,
+    LocalExtractiveAnswerProvider,
+    _query_terms,
+    validate_provider_answer,
+)
 from .bootstrap import init_memory_home
 from .catalog import (
+    CATALOG_VERSION,
     DEFAULT_BATCH_READ_MAX_IDS,
     DEFAULT_BATCH_READ_PER_RECORD_CHARS,
     DEFAULT_BATCH_READ_TOTAL_CHARS,
     DEFAULT_CATALOG_PAGE_LIMIT,
     DEFAULT_OPEN_CONTEXT_MAX_BYTES,
     MAX_CATALOG_PAGE_LIMIT,
+    MAX_QUERY_CHARS,
+    compute_filter_hash,
+    compute_scope_hash,
+    serialized_utf8_bytes,
 )
-from .catalog_service import _project_accessible, build_catalog_page
+from .catalog_service import VALID_CATALOG_KINDS, _project_accessible, build_catalog_page
 from .config import MemoryConfig
 from .consolidation import ConsolidationProvider, StubConsolidationProvider
-from .documents import delete_document_artifacts
+from .documents import (
+    DEFAULT_READ_DOC_MAX_CHARS,
+    MAX_READ_DOC_MAX_CHARS,
+    archive_attachment_revision,
+    delete_document_artifacts,
+    invalidate_extraction_cache,
+    normalize_source_key,
+    read_extraction_cache,
+    slice_text_bounded,
+)
 from .errors import MemoryServiceError
 from .frontmatter import content_hash, render_markdown
 from .ids import canonical_json_bytes, canonical_request_hash, new_id, sha256_bytes, sha256_text, utc_now, utc_now_iso
@@ -74,6 +100,7 @@ MUTATING_OPERATIONS = frozenset(
         "create_task",
         "update_task",
         "ingest_document",
+        "sync_document",
         "end_session",
         "archive_record",
         "forget_record",
@@ -97,6 +124,7 @@ class MemoryCore:
         config: MemoryConfig,
         *,
         provider: ConsolidationProvider | None = None,
+        answer_provider: AnswerProvider | None = None,
         auto_init: bool = True,
     ) -> None:
         self.config = config
@@ -108,6 +136,8 @@ class MemoryCore:
         self.journal = MutationJournal(config)
         self.index = MemoryIndex(config)
         self.provider: ConsolidationProvider = provider or StubConsolidationProvider()
+        self.local_answer_provider = LocalExtractiveAnswerProvider()
+        self.answer_provider: AnswerProvider | None = answer_provider
 
         # Startup crash recovery before serving content (Design Section 10)
         recovery = self.journal.recover_incomplete()
@@ -138,10 +168,15 @@ class MemoryCore:
         context_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Execute a logical operation and return the Section 9.1 response envelope."""
+        """Execute a logical operation, record privacy-safe operational metrics, and return Section 9.1 envelope."""
+        t0 = time.perf_counter()
         request_id = new_id("req")
         inp = payload or {}
         warnings: list[str] = []
+        active_scopes: list[str] = list(client.allowed_scopes)
+        req_bytes = serialized_utf8_bytes(inp) if isinstance(inp, (dict, list, str, int, float, bool)) else 0
+        response: dict[str, Any]
+        error_code: str | None = None
 
         try:
             if not isinstance(inp, dict):
@@ -149,69 +184,7 @@ class MemoryCore:
 
             if operation == "open_context":
                 data = self.open_context(client=client, payload=inp)
-                return {
-                    "request_id": request_id,
-                    "ok": True,
-                    "data": data,
-                    "policy_version": self.config.policy_version,
-                    "warnings": warnings,
-                }
-
-            # Always validate context & current credential permissions FIRST (R01, R02)
-            ctx = self._require_context(client, context_id)
-            handler = self._HANDLERS.get(operation)
-            if handler is None:
-                raise MemoryServiceError("validation_failed", f"Unknown operation: {operation}")
-
-            if operation not in MUTATING_OPERATIONS:
-                data = handler(self, client=client, ctx=ctx, payload=inp, warnings=warnings)
-                return {
-                    "request_id": request_id,
-                    "ok": True,
-                    "data": data,
-                    "policy_version": self.config.policy_version,
-                    "warnings": warnings,
-                }
-
-            # Mutating operation: check write permission and mandatory idempotency_key
-            if not client.can_write:
-                raise MemoryServiceError("authentication_required", "Client credential is read-only")
-            if not idempotency_key or not isinstance(idempotency_key, str) or not idempotency_key.strip():
-                raise MemoryServiceError(
-                    "validation_failed",
-                    f"idempotency_key is mandatory for operation '{operation}'",
-                )
-
-            req_hash = canonical_request_hash(operation, inp)
-
-            # Fast-path unlocked check (enforces current context scope on cached results: F08)
-            cached = self._check_idempotency_receipt(
-                client.client_id, idempotency_key, operation, req_hash, ctx["allowed_scopes"]
-            )
-            if cached is not None:
-                return cached
-
-            # Coordinated mutation boundary prevents concurrent duplicates (R08) and recovers
-            # committed journal entries even if crash occurred before record_response or save_idempotency (R09, F04)
-            with self.journal.mutation_boundary():
-                cached_locked = self._check_idempotency_locked(
-                    client.client_id, idempotency_key, operation, req_hash, ctx["allowed_scopes"]
-                )
-                if cached_locked is not None:
-                    return cached_locked
-
-                data = handler(
-                    self,
-                    client=client,
-                    ctx=ctx,
-                    payload=inp,
-                    warnings=warnings,
-                    idempotency_meta={
-                        "client_id": client.client_id,
-                        "idempotency_key": idempotency_key,
-                        "request_hash": req_hash,
-                    },
-                )
+                active_scopes = list(data.get("allowed_scopes") or active_scopes)
                 response = {
                     "request_id": request_id,
                     "ok": True,
@@ -219,28 +192,249 @@ class MemoryCore:
                     "policy_version": self.config.policy_version,
                     "warnings": warnings,
                 }
-                mut_scope = self._infer_mutation_scope(operation, inp, data)
-                mut_id = data.get("mutation_id")
-                if isinstance(mut_id, str):
-                    self.journal.record_response(mut_id, response)
-                self.index.save_idempotency(
-                    client_id=client.client_id,
-                    key=idempotency_key,
-                    operation=operation,
-                    request_hash=req_hash,
-                    response=response,
-                    scope_id=mut_scope,
-                )
-                return response
+            else:
+                # Always validate context & current credential permissions FIRST (R01, R02)
+                ctx = self._require_context(client, context_id)
+                active_scopes = list(ctx["allowed_scopes"])
+                handler = self._HANDLERS.get(operation)
+                if handler is None:
+                    raise MemoryServiceError("validation_failed", f"Unknown operation: {operation}")
+
+                if operation not in MUTATING_OPERATIONS:
+                    data = handler(self, client=client, ctx=ctx, payload=inp, warnings=warnings)
+                    response = {
+                        "request_id": request_id,
+                        "ok": True,
+                        "data": data,
+                        "policy_version": self.config.policy_version,
+                        "warnings": warnings,
+                    }
+                else:
+                    # Mutating operation: check write permission and mandatory idempotency_key
+                    if not client.can_write:
+                        raise MemoryServiceError("authentication_required", "Client credential is read-only")
+                    if not idempotency_key or not isinstance(idempotency_key, str) or not idempotency_key.strip():
+                        raise MemoryServiceError(
+                            "validation_failed",
+                            f"idempotency_key is mandatory for operation '{operation}'",
+                        )
+
+                    req_hash = canonical_request_hash(operation, inp)
+
+                    # Fast-path unlocked check (enforces current context scope on cached results: F08)
+                    cached = self._check_idempotency_receipt(
+                        client.client_id, idempotency_key, operation, req_hash, ctx["allowed_scopes"]
+                    )
+                    if cached is not None:
+                        response = cached
+                    else:
+                        # Coordinated mutation boundary prevents concurrent duplicates (R08) and recovers
+                        # committed journal entries even if crash occurred before record_response or save_idempotency (R09, F04)
+                        with self.journal.mutation_boundary():
+                            cached_locked = self._check_idempotency_locked(
+                                client.client_id, idempotency_key, operation, req_hash, ctx["allowed_scopes"]
+                            )
+                            if cached_locked is not None:
+                                response = cached_locked
+                            else:
+                                data = handler(
+                                    self,
+                                    client=client,
+                                    ctx=ctx,
+                                    payload=inp,
+                                    warnings=warnings,
+                                    idempotency_meta={
+                                        "client_id": client.client_id,
+                                        "idempotency_key": idempotency_key,
+                                        "request_hash": req_hash,
+                                    },
+                                )
+                                response = {
+                                    "request_id": request_id,
+                                    "ok": True,
+                                    "data": data,
+                                    "policy_version": self.config.policy_version,
+                                    "warnings": warnings,
+                                }
+                                mut_scope = self._infer_mutation_scope(operation, inp, data)
+                                mut_id = data.get("mutation_id")
+                                if isinstance(mut_id, str):
+                                    self.journal.record_response(mut_id, response)
+                                self.index.save_idempotency(
+                                    client_id=client.client_id,
+                                    key=idempotency_key,
+                                    operation=operation,
+                                    request_hash=req_hash,
+                                    response=response,
+                                    scope_id=mut_scope,
+                                )
 
         except MemoryServiceError as exc:
-            return {
+            error_code = exc.code
+            response = {
                 "request_id": request_id,
                 "ok": False,
                 "error": exc.to_dict(),
                 "policy_version": self.config.policy_version,
                 "warnings": warnings,
             }
+
+        self._record_dispatch_metric(
+            operation=operation,
+            client_id=client.client_id,
+            scope_ids=active_scopes,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            request_bytes=req_bytes,
+            response=response,
+            error_code=error_code,
+        )
+        return response
+
+    def _record_dispatch_metric(
+        self,
+        *,
+        operation: str,
+        client_id: str,
+        scope_ids: list[str],
+        elapsed_ms: float,
+        request_bytes: int,
+        response: dict[str, Any],
+        error_code: str | None,
+    ) -> None:
+        """Record a content-free OperationMetric. Failure here must never fail the caller's operation."""
+        try:
+            resp_bytes = serialized_utf8_bytes(response)
+            est_tokens = int(math.ceil(resp_bytes / 4.0)) if resp_bytes > 0 else 0
+            data = response.get("data") if isinstance(response.get("data"), dict) else {}
+
+            result_count: int | None = None
+            evidence_chars: int | None = None
+            truncated = False
+            provider: str | None = None
+            model: str | None = None
+            prov_in: int | None = None
+            prov_out: int | None = None
+            prov_tot: int | None = None
+            prov_cache: int | None = None
+            prov_lat: float | None = None
+
+            if operation == "open_context":
+                cat = (data.get("bootstrap") or {}).get("catalog") or {}
+                diag = cat.get("diagnostics") or {}
+                result_count = diag.get("returned_count")
+                truncated = bool(diag.get("truncated", False))
+            elif operation == "catalog_page":
+                diag = data.get("diagnostics") or {}
+                result_count = diag.get("returned_count")
+                truncated = bool(diag.get("truncated", False))
+            elif operation == "search_memory":
+                result_count = data.get("total")
+            elif operation == "read_records":
+                result_count = data.get("succeeded_count")
+                truncated = bool(data.get("truncated", False))
+            elif operation in ("read_page", "read_document"):
+                result_count = 1 if response.get("ok") else 0
+                truncated = bool(data.get("truncated", False))
+            elif operation == "answer_memory":
+                diag = data.get("diagnostics") or {}
+                result_count = diag.get("evidence_count")
+                evidence_chars = diag.get("evidence_chars")
+                truncated = bool(data.get("truncated", False))
+                provider = data.get("provider")
+                model = data.get("model")
+                prov_lat = diag.get("provider_latency_ms")
+                usage = data.get("usage") or {}
+                if isinstance(usage, dict):
+                    prov_in = usage.get("provider_input_tokens")
+                    prov_out = usage.get("provider_output_tokens")
+                    prov_tot = usage.get("provider_total_tokens")
+                    prov_cache = usage.get("provider_cache_tokens")
+
+            if response.get("ok"):
+                if isinstance(data.get("provider_error"), dict):
+                    outcome = "provider_error"
+                else:
+                    outcome = "ok"
+            else:
+                code = error_code or str((response.get("error") or {}).get("code") or "processing_failed")
+                if code in ("authentication_required", "context_required", "context_expired", "metrics_forbidden", "external_processing_not_allowed"):
+                    outcome = "authorization_error"
+                elif code in ("validation_failed", "invalid_detail_level", "invalid_query", "document_cursor_invalid", "source_key_invalid", "document_hash_mismatch"):
+                    outcome = "validation_error"
+                elif code in ("answer_provider_unavailable", "answer_validation_failed"):
+                    outcome = "provider_error"
+                elif code == "not_found_or_unavailable":
+                    outcome = "not_found"
+                elif code in ("revision_conflict", "idempotency_conflict", "source_conflict", "document_revision_conflict"):
+                    outcome = "conflict"
+                else:
+                    outcome = "processing_error"
+
+            self.index.record_operation_metric(
+                metric_id=new_id("met"),
+                recorded_at=utc_now_iso(),
+                operation=operation,
+                client_id=client_id,
+                scope_ids=scope_ids,
+                elapsed_ms=elapsed_ms,
+                request_bytes=request_bytes,
+                response_bytes=resp_bytes,
+                result_count=result_count,
+                evidence_chars=evidence_chars,
+                truncated=truncated,
+                estimated_response_tokens=est_tokens,
+                provider=provider,
+                model=model,
+                provider_input_tokens=prov_in,
+                provider_output_tokens=prov_out,
+                provider_total_tokens=prov_tot,
+                provider_cache_tokens=prov_cache,
+                provider_latency_ms=prov_lat,
+                outcome=outcome,
+            )
+        except Exception as exc:
+            print(f"ai-memory telemetry warning ({operation}): {type(exc).__name__}", file=sys.stderr)
+
+    def usage_metrics(
+        self, *, client: ClientIdentity, ctx: dict[str, Any], payload: dict[str, Any], warnings: list[str]
+    ) -> dict[str, Any]:
+        """Owner/admin-only aggregate usage telemetry and optional retention compaction (WP4)."""
+        if "*" not in client.allowed_scopes or "*" not in ctx["allowed_scopes"]:
+            raise MemoryServiceError(
+                "metrics_forbidden",
+                "usage_metrics requires owner/admin permissions ('*' scope)",
+            )
+        date_from = payload.get("date_from")
+        date_to = payload.get("date_to")
+        operation = payload.get("operation")
+        interval = str(payload.get("interval") or "total").strip().lower()
+        if interval not in ("total", "day"):
+            raise MemoryServiceError("validation_failed", "'interval' must be 'total' or 'day'")
+        if date_from is not None and (not isinstance(date_from, str) or not date_from.strip()):
+            raise MemoryServiceError("validation_failed", "'date_from' must be an ISO date/timestamp string")
+        if date_to is not None and (not isinstance(date_to, str) or not date_to.strip()):
+            raise MemoryServiceError("validation_failed", "'date_to' must be an ISO date/timestamp string")
+        if operation is not None and (not isinstance(operation, str) or not operation.strip()):
+            raise MemoryServiceError("validation_failed", "'operation' must be a non-empty string")
+
+        compaction: dict[str, int] | None = None
+        if payload.get("run_compaction"):
+            retention_days = payload.get("retention_days", self.config.metrics_retention_days)
+            if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 0:
+                raise MemoryServiceError("validation_failed", "'retention_days' must be a non-negative integer")
+            cutoff = (utc_now() - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            compaction = self.index.compact_operation_metrics(cutoff_iso=cutoff)
+
+        report = self.index.query_usage_metrics(
+            date_from=date_from.strip() if isinstance(date_from, str) else None,
+            date_to=date_to.strip() if isinstance(date_to, str) else None,
+            operation=operation.strip() if isinstance(operation, str) else None,
+            interval=interval,
+        )
+        report["retention_days"] = self.config.metrics_retention_days
+        if compaction is not None:
+            report["compaction"] = compaction
+        return report
 
     def _infer_mutation_scope(self, operation: str, inp: dict[str, Any], data: dict[str, Any]) -> str | None:
         for src in (data, inp):
@@ -377,7 +571,26 @@ class MemoryCore:
             raise MemoryServiceError("validation_failed", "'project_id' must be a non-empty string when provided")
         project_id = project_id.strip() if isinstance(project_id, str) else None
 
-        raw_cat_limit = payload.get("catalog_limit", DEFAULT_CATALOG_PAGE_LIMIT)
+        raw_detail = payload.get("detail_level", "compact")
+        if not isinstance(raw_detail, str) or raw_detail not in ("compact", "expanded"):
+            raise MemoryServiceError(
+                "invalid_detail_level",
+                "'detail_level' must be 'compact' or 'expanded'",
+            )
+        detail_level = raw_detail
+
+        default_cat_limit = (
+            self.config.compact_catalog_limit
+            if detail_level == "compact"
+            else self.config.expanded_catalog_limit
+        )
+        default_max_bytes = (
+            self.config.compact_open_context_max_bytes
+            if detail_level == "compact"
+            else self.config.expanded_open_context_max_bytes
+        )
+
+        raw_cat_limit = payload.get("catalog_limit", default_cat_limit)
         if not isinstance(raw_cat_limit, int) or isinstance(raw_cat_limit, bool) or raw_cat_limit < 1 or raw_cat_limit > MAX_CATALOG_PAGE_LIMIT:
             raise MemoryServiceError(
                 "validation_failed",
@@ -385,7 +598,10 @@ class MemoryCore:
             )
         include_note_catalog = bool(payload.get("include_note_catalog", False))
         include_archived = bool(payload.get("include_archived", False))
-        max_bytes = int(payload.get("max_bytes", DEFAULT_OPEN_CONTEXT_MAX_BYTES))
+        raw_max_bytes = payload.get("max_bytes", default_max_bytes)
+        if not isinstance(raw_max_bytes, int) or isinstance(raw_max_bytes, bool) or raw_max_bytes < 1:
+            raise MemoryServiceError("validation_failed", "'max_bytes' must be a positive integer")
+        max_bytes = raw_max_bytes
 
         effective_scopes = intersect_scopes(client.allowed_scopes, requested_scopes)
         if not effective_scopes:
@@ -415,6 +631,7 @@ class MemoryCore:
             project_id=project_id,
             areas_registry=self.areas,
             ctx=ctx,
+            detail_level=detail_level,
             catalog_limit=raw_cat_limit,
             include_note_catalog=include_note_catalog,
             include_archived=include_archived,
@@ -425,6 +642,7 @@ class MemoryCore:
             "allowed_scopes": effective_scopes,
             "policy_version": ctx["policy_version"],
             "expires_at": ctx["expires_at"],
+            "bootstrap_mode": detail_level,
             "bootstrap": packet,
         }
 
@@ -829,6 +1047,338 @@ class MemoryCore:
             for r in rows
         ]
         return {"results": results, "total": len(results)}
+
+    def answer_memory(
+        self, *, client: ClientIdentity, ctx: dict[str, Any], payload: dict[str, Any], warnings: list[str]
+    ) -> dict[str, Any]:
+        """Local-first grounded query answering with optional strictly scope-gated Gemini synthesis (WP3)."""
+        t0 = time.perf_counter()
+        raw_query = payload.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            raise MemoryServiceError("invalid_query", "answer_memory requires a non-empty 'query'")
+        query = raw_query.strip()
+        if len(query) > MAX_QUERY_CHARS:
+            raise MemoryServiceError("invalid_query", f"query exceeds max length ({MAX_QUERY_CHARS})")
+
+        raw_provider = payload.get("provider", "local")
+        if not isinstance(raw_provider, str) or raw_provider not in ("local", "gemini"):
+            raise MemoryServiceError("validation_failed", "'provider' must be 'local' or 'gemini'")
+        provider_name = raw_provider
+
+        raw_limit = payload.get("limit", self.config.answer_default_limit)
+        if not isinstance(raw_limit, int) or isinstance(raw_limit, bool) or raw_limit < 1:
+            raise MemoryServiceError("validation_failed", "'limit' must be an integer >= 1")
+        limit = min(raw_limit, self.config.answer_max_limit)
+
+        raw_ev_chars = payload.get("max_evidence_chars", self.config.answer_default_evidence_chars)
+        if not isinstance(raw_ev_chars, int) or isinstance(raw_ev_chars, bool) or raw_ev_chars < 256:
+            raise MemoryServiceError("validation_failed", "'max_evidence_chars' must be an integer >= 256")
+        max_evidence_chars = min(raw_ev_chars, self.config.answer_max_evidence_chars)
+
+        project_id = payload.get("project_id")
+        if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
+            raise MemoryServiceError("validation_failed", "'project_id' must be a non-empty string when provided")
+        project_id = project_id.strip() if isinstance(project_id, str) else None
+
+        raw_kinds = payload.get("kinds")
+        if raw_kinds is None:
+            kinds = ["memory", "task", "project", "document"]
+        else:
+            if not isinstance(raw_kinds, list) or not raw_kinds:
+                raise MemoryServiceError("validation_failed", "'kinds' must be a non-empty list")
+            kinds = sorted(set(str(k).strip().lower() for k in raw_kinds if str(k).strip()))
+            invalid_k = set(kinds) - VALID_CATALOG_KINDS
+            if invalid_k:
+                raise MemoryServiceError("validation_failed", f"Unsupported kinds: {sorted(invalid_k)}")
+
+        filter_scopes = payload.get("scopes")
+        if filter_scopes is not None and not isinstance(filter_scopes, list):
+            raise MemoryServiceError("validation_failed", "'scopes' must be a list of scope IDs")
+        effective_scopes = (
+            intersect_scopes(ctx["allowed_scopes"], filter_scopes) if filter_scopes else list(ctx["allowed_scopes"])
+        )
+
+        # Pre-check external Gemini gate when caller explicitly asks for Gemini
+        approved_answer_scopes: tuple[str, ...] = ()
+        if provider_name == "gemini":
+            if isinstance(self.answer_provider, GeminiAnswerProvider):
+                approved_answer_scopes = self.answer_provider.allowed_answer_scopes
+            elif self.config.gemini_answer_scopes:
+                approved_answer_scopes = self.config.gemini_answer_scopes
+            if not approved_answer_scopes or "*" in approved_answer_scopes:
+                raise MemoryServiceError(
+                    "external_processing_not_allowed",
+                    "Gemini answering is disabled; configure explicit non-wildcard AI_MEMORY_GEMINI_ANSWER_SCOPES",
+                )
+            if self.answer_provider is None:
+                raise MemoryServiceError(
+                    "answer_provider_unavailable",
+                    "Gemini answer provider is not configured on this server",
+                    retryable=True,
+                )
+
+        if not effective_scopes or not _project_accessible(self.index, project_id, effective_scopes):
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return {
+                "answer": "No matching permitted records were found for this query.",
+                "evidence_status": "none",
+                "citations": [],
+                "related_record_ids": [],
+                "missing_information": "No permitted records matched in the active scopes.",
+                "next_step": "Broaden query terms or verify scope/project selection.",
+                "provider": "local",
+                "model": self.local_answer_provider.model_name,
+                "truncated": False,
+                "diagnostics": {
+                    "candidate_count": 0,
+                    "evidence_count": 0,
+                    "evidence_chars": 0,
+                    "pending_document_ids": [],
+                    "failed_document_ids": [],
+                    "elapsed_ms": elapsed_ms,
+                },
+            }
+
+        terms = _query_terms(query)
+        rec_kinds = [k for k in kinds if k != "note"]
+        candidates: list[dict[str, Any]] = []
+        if rec_kinds:
+            candidates.extend(
+                self.index.search_records_for_answer(
+                    terms=terms,
+                    permitted_scopes=effective_scopes,
+                    kinds=rec_kinds,
+                    project_id=project_id,
+                    include_archived=False,
+                    limit=limit,
+                )
+            )
+        if "note" in kinds and len(candidates) < limit:
+            note_rows = self.index.query_catalog_notes(
+                permitted_scopes=effective_scopes,
+                project_id=project_id,
+                query=" ".join(terms) if terms else query,
+                limit=max(1, limit - len(candidates)),
+            )
+            candidates.extend(note_rows)
+        candidates = candidates[:limit]
+
+        # Build bounded evidence chunks via internal authorized read paths
+        evidence: list[EvidenceChunk] = []
+        pending_doc_ids: list[str] = []
+        failed_doc_ids: list[str] = []
+        related_ids: list[str] = []
+        remaining_chars = max_evidence_chars
+        clipped = False
+
+        for cand in candidates:
+            if remaining_chars <= 0:
+                clipped = True
+                break
+            cid = cand["id"]
+            ckind = cand["kind"]
+            cscope = cand["scope_id"]
+            if not scope_permitted(cscope, effective_scopes):
+                continue
+
+            if ckind == "note":
+                note_path_rel = str(cand.get("path") or "").lstrip("/")
+                if not note_path_rel:
+                    continue
+                abs_note = ensure_within(self.config.vault_dir, self.config.vault_dir / note_path_rel)
+                if not abs_note.is_file() or abs_note.is_symlink():
+                    continue
+                raw_text = abs_note.read_text(encoding="utf-8", errors="replace")
+                chunk_text = raw_text[:remaining_chars]
+                if len(raw_text) > remaining_chars:
+                    clipped = True
+                remaining_chars -= len(chunk_text)
+                evidence.append(
+                    EvidenceChunk(
+                        record_id=cid,
+                        kind="note",
+                        scope_id=cscope,
+                        title=cand["title"],
+                        status=cand.get("status", "current"),
+                        revision=1,
+                        text=chunk_text,
+                        updated_at=cand.get("updated_at", ""),
+                    )
+                )
+                if len(related_ids) < 5:
+                    related_ids.append(cid)
+                continue
+
+            # Reconcile canonical record file so updated revisions/hashes are always respected
+            rec = self.index.reconcile_record_file(cid)
+            if rec is None or not scope_permitted(rec["scope_id"], effective_scopes):
+                continue
+            filtered_sources = self._filter_sources_for_scope(
+                rec["metadata"].get("sources", []), ctx["allowed_scopes"]
+            )
+
+            if ckind == "document":
+                ext_status = str(rec["metadata"].get("extraction_status") or "pending")
+                if ext_status == "pending":
+                    pending_doc_ids.append(cid)
+                    if len(related_ids) < 5:
+                        related_ids.append(cid)
+                    continue
+                if ext_status in ("failed", "skipped"):
+                    failed_doc_ids.append(cid)
+                    if len(related_ids) < 5:
+                        related_ids.append(cid)
+                    continue
+                try:
+                    doc_read = self.read_document(
+                        client=client,
+                        ctx=ctx,
+                        payload={"document_id": cid, "page": 1, "max_chars": min(remaining_chars, MAX_READ_DOC_MAX_CHARS)},
+                        warnings=warnings,
+                    )
+                    doc_text = str(doc_read.get("text") or "")
+                    if doc_read.get("truncated") or doc_read.get("has_more"):
+                        clipped = True
+                    remaining_chars -= len(doc_text)
+                    evidence.append(
+                        EvidenceChunk(
+                            record_id=cid,
+                            kind="document",
+                            scope_id=rec["scope_id"],
+                            title=rec["title"],
+                            status=ext_status,
+                            revision=int(rec["revision"]),
+                            text=doc_text,
+                            page=int(doc_read.get("page", 1)),
+                            source_refs=filtered_sources,
+                            updated_at=rec["updated_at"],
+                            extraction_status=ext_status,
+                        )
+                    )
+                    if len(related_ids) < 5:
+                        related_ids.append(cid)
+                except MemoryServiceError as exc:
+                    if exc.code == "document_processing":
+                        pending_doc_ids.append(cid)
+                    else:
+                        failed_doc_ids.append(cid)
+                    if len(related_ids) < 5:
+                        related_ids.append(cid)
+                continue
+
+            # Memory / task / project / session: use reconciled body bounded by remaining_chars
+            body = str(rec.get("body") or "")
+            chunk_text = body[:remaining_chars]
+            if len(body) > remaining_chars:
+                clipped = True
+            remaining_chars -= len(chunk_text)
+            evidence.append(
+                EvidenceChunk(
+                    record_id=cid,
+                    kind=ckind,
+                    scope_id=rec["scope_id"],
+                    title=rec["title"],
+                    status=rec["status"],
+                    revision=int(rec["revision"]),
+                    text=chunk_text,
+                    source_refs=filtered_sources,
+                    updated_at=rec["updated_at"],
+                )
+            )
+            if len(related_ids) < 5:
+                related_ids.append(cid)
+
+        evidence_chars = sum(len(ch.text) for ch in evidence)
+        policy = {
+            "max_answer_chars": self.config.answer_max_response_chars,
+            "pending_document_ids": pending_doc_ids,
+            "failed_document_ids": failed_doc_ids,
+            "clipped": clipped,
+        }
+
+        provider_error: dict[str, Any] | None = None
+        result: AnswerResult
+
+        if provider_name == "gemini" and evidence:
+            # Verify EVERY selected evidence chunk's scope before sending anything externally
+            approved_list = list(approved_answer_scopes)
+            for ch in evidence:
+                if not scope_permitted(ch.scope_id, approved_list):
+                    raise MemoryServiceError(
+                        "external_processing_not_allowed",
+                        f"External Gemini answering is not approved for evidence scope '{ch.scope_id}'",
+                    )
+            try:
+                assert self.answer_provider is not None
+                raw_res = self.answer_provider.answer(query=query, evidence=evidence, policy=policy)
+                # Double-check validation at core boundary too (defense-in-depth for custom providers)
+                validate_provider_answer(
+                    raw_payload={
+                        "answer": raw_res.answer,
+                        "citations": raw_res.citations,
+                        "evidence_status": raw_res.evidence_status,
+                        "missing_information": raw_res.missing_information,
+                    },
+                    evidence=evidence,
+                    max_answer_chars=self.config.answer_max_response_chars,
+                )
+                result = raw_res
+            except MemoryServiceError as exc:
+                if exc.code == "external_processing_not_allowed":
+                    raise
+                provider_error = {"code": exc.code, "message": "External answer provider error; fell back to local answer"}
+                warnings.append("External answer provider failed; returned local extractive answer")
+                result = self.local_answer_provider.answer(query=query, evidence=evidence, policy=policy)
+            except Exception as exc:
+                # Never expose API keys, prompt payloads, or full upstream responses
+                err_code = "answer_validation_failed" if isinstance(exc, ValueError) else "answer_provider_unavailable"
+                provider_error = {
+                    "code": err_code,
+                    "message": f"External answer provider fallback ({type(exc).__name__})",
+                }
+                warnings.append("External answer provider failed validation or transport; returned local extractive answer")
+                result = self.local_answer_provider.answer(query=query, evidence=evidence, policy=policy)
+        else:
+            result = self.local_answer_provider.answer(query=query, evidence=evidence, policy=policy)
+
+        next_step: str | None = None
+        if result.evidence_status in ("partial", "none"):
+            doc_ids = [ch.record_id for ch in evidence if ch.kind == "document"] + pending_doc_ids
+            if pending_doc_ids:
+                next_step = f"Wait for extraction and call read_document on: {', '.join(pending_doc_ids[:3])}"
+            elif doc_ids:
+                next_step = f"Inspect full document content with read_document on: {', '.join(doc_ids[:3])}"
+            elif related_ids:
+                next_step = f"Read full records with read_records on: {', '.join(related_ids[:3])}"
+            else:
+                next_step = "Try broader keywords with search_memory or catalog_page, or clarify missing information."
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        out: dict[str, Any] = {
+            "answer": result.answer,
+            "evidence_status": result.evidence_status,
+            "citations": result.citations,
+            "related_record_ids": related_ids[:5],
+            "missing_information": result.missing_information,
+            "next_step": next_step,
+            "provider": result.provider,
+            "model": result.model,
+            "truncated": clipped,
+            "diagnostics": {
+                "candidate_count": len(candidates),
+                "evidence_count": len(evidence),
+                "evidence_chars": evidence_chars,
+                "pending_document_ids": pending_doc_ids,
+                "failed_document_ids": failed_doc_ids,
+                "elapsed_ms": elapsed_ms,
+                "provider_latency_ms": result.provider_metadata.get("provider_latency_ms"),
+            },
+        }
+        if result.usage_metadata:
+            out["usage"] = result.usage_metadata
+        if provider_error is not None:
+            out["provider_error"] = provider_error
+        return out
 
     def read_page(
         self, *, client: ClientIdentity, ctx: dict[str, Any], payload: dict[str, Any], warnings: list[str]
@@ -1533,6 +2083,450 @@ class MemoryCore:
             "mutation_id": entry["mutation_id"],
         }
 
+    def read_document(
+        self,
+        *,
+        client: ClientIdentity,
+        ctx: dict[str, Any],
+        payload: dict[str, Any],
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        """Bounded, cursor-paginated read of extracted document text from cache (WP2)."""
+        raw_doc_id = payload.get("document_id")
+        if not isinstance(raw_doc_id, str) or not raw_doc_id.strip():
+            raise MemoryServiceError("validation_failed", "read_document requires a non-empty 'document_id'")
+        doc_id = raw_doc_id.strip()
+        if "/" in doc_id or "\\" in doc_id or ".." in doc_id or "\x00" in doc_id:
+            raise MemoryServiceError("validation_failed", "read_document accepts a document_id, never a filesystem path")
+
+        raw_page = payload.get("page")
+        raw_cursor = payload.get("cursor")
+        if raw_page is not None and raw_cursor is not None:
+            raise MemoryServiceError("validation_failed", "'page' and 'cursor' are mutually exclusive")
+
+        raw_max_chars = payload.get("max_chars", DEFAULT_READ_DOC_MAX_CHARS)
+        if not isinstance(raw_max_chars, int) or isinstance(raw_max_chars, bool) or raw_max_chars < 1:
+            raise MemoryServiceError("validation_failed", "'max_chars' must be a positive integer")
+        max_chars = min(raw_max_chars, MAX_READ_DOC_MAX_CHARS)
+
+        rec = self.index.reconcile_record_file(doc_id)
+        if rec is None:
+            raise MemoryServiceError("not_found_or_unavailable", "Document not found or unavailable")
+        require_scope(rec["scope_id"], ctx["allowed_scopes"], hide_existence=True)
+        if rec["kind"] != "document":
+            raise MemoryServiceError("validation_failed", "read_document only supports document records")
+
+        meta = rec["metadata"]
+        ext_status = str(meta.get("extraction_status") or "pending")
+        rev = int(rec["revision"])
+
+        if ext_status == "pending":
+            raise MemoryServiceError(
+                "document_processing",
+                "Document extraction is pending; retry after background extraction completes",
+                retryable=True,
+                details={
+                    "document_id": doc_id,
+                    "extraction_status": "pending",
+                    "revision": rev,
+                    "retry_hint": "Retry read_document once extraction finishes.",
+                },
+            )
+        if ext_status in ("failed", "skipped"):
+            raise MemoryServiceError(
+                "document_extraction_failed",
+                f"Document extraction status is '{ext_status}'; use read_page for metadata only",
+                details={
+                    "document_id": doc_id,
+                    "extraction_status": ext_status,
+                    "revision": rev,
+                    "fallback": "read_page",
+                },
+            )
+
+        scope_hash = compute_scope_hash(ctx["allowed_scopes"])
+        filter_hash = compute_filter_hash({"op": "read_document", "document_id": doc_id, "revision": rev})
+        page_num = 1
+        offset = 0
+
+        if raw_cursor is not None:
+            if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+                raise MemoryServiceError("document_cursor_invalid", "cursor must be a non-empty string")
+            cur_row = self.index.get_cursor(raw_cursor.strip())
+            if cur_row is None:
+                raise MemoryServiceError("document_cursor_invalid", "Document cursor is invalid or expired")
+            cur_payload = cur_row["payload"]
+            if (
+                int(cur_row["version"]) != CATALOG_VERSION
+                or cur_row["context_id"] != ctx["context_id"]
+                or cur_row["client_id"] != client.client_id
+                or cur_row["scope_hash"] != scope_hash
+                or cur_row["filter_hash"] != filter_hash
+                or cur_row["expires_at"] <= utc_now_iso()
+                or cur_payload.get("mode") != "document"
+                or cur_payload.get("document_id") != doc_id
+                or int(cur_payload.get("revision", -1)) != rev
+            ):
+                raise MemoryServiceError(
+                    "document_cursor_invalid",
+                    "Document cursor is expired, mismatched, or stale for the current document revision",
+                )
+            page_num = int(cur_payload.get("page", 1))
+            offset = int(cur_payload.get("offset", 0))
+        elif raw_page is not None:
+            if not isinstance(raw_page, int) or isinstance(raw_page, bool) or raw_page < 1:
+                raise MemoryServiceError("validation_failed", "'page' must be a 1-based integer >= 1")
+            page_num = raw_page
+
+        cache = read_extraction_cache(self.config, doc_id)
+        if cache is None:
+            raise MemoryServiceError(
+                "document_extraction_failed",
+                "Extracted document cache is unavailable; use read_page for metadata or re-sync",
+                details={"document_id": doc_id, "extraction_status": ext_status, "revision": rev},
+            )
+        pages = cache.get("pages") or []
+        page_count = int(cache.get("page_count") or len(pages) or 0)
+        if not pages:
+            return {
+                "document_id": doc_id,
+                "title": rec["title"],
+                "scope_id": rec["scope_id"],
+                "revision": rev,
+                "checksum_sha256": meta.get("checksum_sha256"),
+                "extraction_status": ext_status,
+                "page": 1,
+                "page_count": page_count,
+                "offset": 0,
+                "text": "",
+                "truncated": False,
+                "has_more": False,
+                "next_cursor": None,
+            }
+
+        target_page: dict[str, Any] | None = None
+        for p in pages:
+            if int(p.get("page", 0)) == page_num:
+                target_page = p
+                break
+        if target_page is None and 1 <= page_num <= len(pages):
+            target_page = pages[page_num - 1]
+        if target_page is None:
+            raise MemoryServiceError(
+                "validation_failed",
+                f"Page {page_num} out of range (available pages: {len(pages)})",
+            )
+
+        full_text = str(target_page.get("text") or "")
+        text_slice, next_offset, page_truncated = slice_text_bounded(
+            full_text, offset=offset, max_chars=max_chars
+        )
+
+        next_cursor: str | None = None
+        has_next_page = page_num < len(pages)
+        has_more = page_truncated or has_next_page
+
+        if page_truncated:
+            next_page_num, next_page_offset = page_num, next_offset
+        elif has_next_page:
+            next_page_num, next_page_offset = page_num + 1, 0
+        else:
+            next_page_num, next_page_offset = page_num, next_offset
+
+        if has_more:
+            cursor_id = new_id("dcur")
+            self.index.save_cursor(
+                cursor_id=cursor_id,
+                version=CATALOG_VERSION,
+                context_id=ctx["context_id"],
+                client_id=client.client_id,
+                scope_hash=scope_hash,
+                project_id=rec.get("project_id"),
+                filter_hash=filter_hash,
+                payload={
+                    "mode": "document",
+                    "document_id": doc_id,
+                    "revision": rev,
+                    "page": next_page_num,
+                    "offset": next_page_offset,
+                },
+                issued_at=utc_now_iso(),
+                expires_at=ctx["expires_at"],
+            )
+            next_cursor = cursor_id
+
+        return {
+            "document_id": doc_id,
+            "title": rec["title"],
+            "scope_id": rec["scope_id"],
+            "revision": rev,
+            "checksum_sha256": meta.get("checksum_sha256"),
+            "extraction_status": ext_status,
+            "page": page_num,
+            "page_count": max(page_count, len(pages)),
+            "offset": offset,
+            "text": text_slice,
+            "truncated": page_truncated,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+
+    def sync_document(
+        self,
+        *,
+        client: ClientIdentity,
+        ctx: dict[str, Any],
+        payload: dict[str, Any],
+        warnings: list[str],
+        idempotency_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Idempotent, source_key-addressed document upsert for portable local-to-MCP sync (WP5)."""
+        scope_id = normalize_scope_id(str(payload.get("scope_id") or ""))
+        require_scope(scope_id, ctx["allowed_scopes"])
+
+        source_key = normalize_source_key(payload.get("source_key"))
+        original_filename = Path(str(payload.get("original_filename") or Path(source_key).name)).name
+        media_type = str(payload.get("media_type") or "text/markdown").strip()
+        content_b64 = payload.get("content_base64")
+        if not original_filename or not isinstance(content_b64, str):
+            raise MemoryServiceError(
+                "validation_failed",
+                "sync_document requires 'source_key', 'original_filename', and 'content_base64'",
+            )
+
+        mode = str(payload.get("mode") or "create_or_update").strip()
+        if mode not in ("create_or_update", "if_match_revision"):
+            raise MemoryServiceError("validation_failed", "'mode' must be 'create_or_update' or 'if_match_revision'")
+        if_match_rev = payload.get("if_match_revision")
+        if if_match_rev is not None and (not isinstance(if_match_rev, int) or isinstance(if_match_rev, bool) or if_match_rev < 1):
+            raise MemoryServiceError("validation_failed", "'if_match_revision' must be a positive integer")
+        if mode == "if_match_revision" and if_match_rev is None:
+            raise MemoryServiceError("validation_failed", "mode='if_match_revision' requires 'if_match_revision'")
+
+        try:
+            raw_bytes = base64.b64decode(content_b64, validate=True)
+        except Exception as exc:
+            raise MemoryServiceError("validation_failed", f"Invalid base64 payload: {exc}") from exc
+
+        if len(raw_bytes) > self.config.max_attachment_bytes:
+            raise MemoryServiceError(
+                "validation_failed",
+                f"Attachment exceeds max size ({self.config.max_attachment_bytes} bytes)",
+            )
+
+        actual_sha = sha256_bytes(raw_bytes)
+        declared_sha = payload.get("sha256")
+        if declared_sha is not None:
+            if not isinstance(declared_sha, str) or declared_sha.strip().lower() != actual_sha:
+                raise MemoryServiceError(
+                    "document_hash_mismatch",
+                    "Provided sha256 does not match decoded content_base64 bytes",
+                    details={"expected_sha256": str(declared_sha), "actual_sha256": actual_sha},
+                )
+
+        existing = self.index.find_document_by_source_key(scope_id, source_key)
+
+        if existing is not None:
+            cur_rev = int(existing["revision"])
+            cur_sha = str(existing["metadata"].get("checksum_sha256") or "")
+            if if_match_rev is not None and cur_rev != if_match_rev:
+                raise MemoryServiceError(
+                    "document_revision_conflict",
+                    f"Expected document revision {if_match_rev}, but current revision is {cur_rev}",
+                    details={
+                        "document_id": existing["id"],
+                        "source_key": source_key,
+                        "current_revision": cur_rev,
+                        "current_sha256": cur_sha,
+                    },
+                )
+            if cur_sha == actual_sha:
+                return {
+                    "document_id": existing["id"],
+                    "source_key": source_key,
+                    "scope_id": scope_id,
+                    "revision": cur_rev,
+                    "checksum_sha256": actual_sha,
+                    "action": "unchanged",
+                    "extraction_status": existing["metadata"].get("extraction_status", "pending"),
+                }
+
+            # Content changed: preserve revision snapshot + historical attachment, replace attachment, invalidate cache
+            doc_id = existing["id"]
+            target_path = Path(existing["file_path"])
+            self._save_prior_revision(existing, target_path, actor=client.client_id, reason=f"sync_document update ({source_key})")
+            archive_attachment_revision(
+                self.config,
+                doc_id=doc_id,
+                revision=cur_rev,
+                original_attachment_path=existing["metadata"].get("original_attachment_path"),
+            )
+
+            att_rel = Path(str(existing["metadata"]["original_attachment_path"]))
+            att_path = ensure_within(self.config.records_dir, self.config.records_dir / att_rel)
+            atomic_write_bytes(att_path, raw_bytes)
+            invalidate_extraction_cache(self.config, doc_id)
+
+            now = utc_now_iso()
+            meta = dict(existing["metadata"])
+            new_rev = cur_rev + 1
+            title = str(payload.get("title") or meta.get("title") or Path(original_filename).stem or doc_id)
+            meta["title"] = title
+            meta["original_filename"] = original_filename
+            meta["media_type"] = media_type
+            meta["checksum_sha256"] = actual_sha
+            meta["size_bytes"] = len(raw_bytes)
+            meta["source_key"] = source_key
+            meta["revision"] = new_rev
+            meta["updated_at"] = now
+            meta["extraction_status"] = "pending"
+            meta["page_count"] = None
+            if payload.get("project_id") is not None:
+                meta["project_id"] = payload.get("project_id")
+            self.schemas.validate("document", meta)
+
+            body = (
+                f"# {title}\n\n"
+                f"## Metadata\n"
+                f"- Source key: `{source_key}`\n"
+                f"- Original filename: `{original_filename}`\n"
+                f"- Media type: `{media_type}`\n"
+                f"- Checksum (SHA-256): `{actual_sha}`\n"
+                f"- Extraction status: `pending`\n"
+            )
+            rendered = render_markdown(meta, body)
+            idem = idempotency_meta or {}
+            entry = self.journal.execute(
+                operation="sync_document",
+                ops=[
+                    FileMutationOp(
+                        path=target_path,
+                        action="write",
+                        after_content=rendered,
+                        expected_before_hash=existing["content_hash"],
+                    )
+                ],
+                metadata={"record_id": doc_id, "document_id": doc_id, "scope_id": scope_id, "source_key": source_key},
+                client_id=idem.get("client_id"),
+                idempotency_key=idem.get("idempotency_key"),
+                request_hash=idem.get("request_hash"),
+            )
+            self.journal.mark_projecting(entry["mutation_id"])
+            self.index.upsert_record(
+                record_id=doc_id,
+                kind="document",
+                meta=meta,
+                body=body,
+                file_path=target_path,
+                raw_hash=content_hash(rendered),
+            )
+            job = self.index.enqueue_job(
+                job_id=new_id("job"),
+                job_type="extract_document",
+                payload={"document_id": doc_id, "scope_id": scope_id, "media_type": media_type},
+            )
+            self.journal.mark_completed(entry["mutation_id"])
+            return {
+                "document_id": doc_id,
+                "source_key": source_key,
+                "scope_id": scope_id,
+                "revision": new_rev,
+                "checksum_sha256": actual_sha,
+                "action": "updated",
+                "extraction_status": "pending",
+                "extraction_job_id": job["job_id"],
+                "mutation_id": entry["mutation_id"],
+            }
+
+        # No existing document for (scope_id, source_key)
+        if if_match_rev is not None:
+            raise MemoryServiceError(
+                "document_revision_conflict",
+                f"Expected document revision {if_match_rev}, but no document exists for source_key '{source_key}'",
+                details={"source_key": source_key, "current_revision": None},
+            )
+
+        doc_id = new_id("doc")
+        now = utc_now_iso()
+        safe_ext = "".join(ch for ch in Path(original_filename).suffix if ch.isalnum() or ch == ".")[:12]
+        att_rel = Path(scope_id.replace("/", "_")) / f"{doc_id}{safe_ext}"
+        att_path = ensure_within(self.config.attachments_dir, self.config.attachments_dir / att_rel)
+        atomic_write_bytes(att_path, raw_bytes)
+
+        title = str(payload.get("title") or Path(original_filename).stem or doc_id)
+        meta = {
+            "schema_version": "1.0",
+            "id": doc_id,
+            "type": "document",
+            "scope_id": scope_id,
+            "project_id": payload.get("project_id"),
+            "title": title,
+            "revision": 1,
+            "original_attachment_path": str(att_path.relative_to(self.config.records_dir)),
+            "original_filename": original_filename,
+            "media_type": media_type,
+            "checksum_sha256": actual_sha,
+            "size_bytes": len(raw_bytes),
+            "acquisition_source": payload.get("acquisition_source") or "sync_document",
+            "source_key": source_key,
+            "acquired_at": now,
+            "updated_at": now,
+            "extraction_status": "pending",
+            "page_count": None,
+            "derived_note_ids": [],
+            "archived": False,
+        }
+        self.schemas.validate("document", meta)
+
+        body = (
+            f"# {title}\n\n"
+            f"## Metadata\n"
+            f"- Source key: `{source_key}`\n"
+            f"- Original filename: `{original_filename}`\n"
+            f"- Media type: `{media_type}`\n"
+            f"- Checksum (SHA-256): `{actual_sha}`\n"
+            f"- Extraction status: `pending`\n"
+        )
+        rendered = render_markdown(meta, body)
+        companion_path = self._resolve_record_path(
+            kind="document", scope_id=scope_id, record_id=doc_id, title=title, folder=payload.get("folder")
+        )
+        idem = idempotency_meta or {}
+        entry = self.journal.execute(
+            operation="sync_document",
+            ops=[FileMutationOp(path=companion_path, action="write", after_content=rendered)],
+            metadata={"record_id": doc_id, "document_id": doc_id, "scope_id": scope_id, "source_key": source_key},
+            client_id=idem.get("client_id"),
+            idempotency_key=idem.get("idempotency_key"),
+            request_hash=idem.get("request_hash"),
+        )
+        self.journal.mark_projecting(entry["mutation_id"])
+        self.index.upsert_record(
+            record_id=doc_id,
+            kind="document",
+            meta=meta,
+            body=body,
+            file_path=companion_path,
+            raw_hash=content_hash(rendered),
+        )
+        job = self.index.enqueue_job(
+            job_id=new_id("job"),
+            job_type="extract_document",
+            payload={"document_id": doc_id, "scope_id": scope_id, "media_type": media_type},
+        )
+        self.journal.mark_completed(entry["mutation_id"])
+        return {
+            "document_id": doc_id,
+            "source_key": source_key,
+            "scope_id": scope_id,
+            "revision": 1,
+            "checksum_sha256": actual_sha,
+            "action": "created",
+            "extraction_status": "pending",
+            "extraction_job_id": job["job_id"],
+            "mutation_id": entry["mutation_id"],
+        }
+
     # -- Archive & Forget -----------------------------------------------------
 
     def archive_record(
@@ -2207,6 +3201,7 @@ class MemoryCore:
         "end_session": end_session,
         "catalog_page": catalog_page,
         "search_memory": search_memory,
+        "answer_memory": answer_memory,
         "read_page": read_page,
         "read_records": read_records,
         "create_memory": create_memory,
@@ -2214,8 +3209,11 @@ class MemoryCore:
         "create_task": create_task,
         "update_task": update_task,
         "ingest_document": ingest_document,
+        "read_document": read_document,
+        "sync_document": sync_document,
         "archive_record": archive_record,
         "forget_record": forget_record,
         "list_areas": list_areas,
         "register_area": register_area,
+        "usage_metrics": usage_metrics,
     }

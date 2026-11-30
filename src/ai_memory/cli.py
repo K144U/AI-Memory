@@ -14,7 +14,7 @@ from .core import MemoryCore
 from .http_server import make_http_server
 from .mcp_server import serve_stdio
 from .worker import BackgroundWorker
-from .provider_config import configured_provider
+from .provider_config import configured_answer_provider, configured_provider
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -154,7 +154,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "serve":
-        core = MemoryCore(config, provider=configured_provider(config))
+        core = MemoryCore(
+            config,
+            provider=configured_provider(config),
+            answer_provider=configured_answer_provider(config),
+        )
         worker = BackgroundWorker(core)
         worker.start()
         server = make_http_server(core, host=args.host, port=args.port)

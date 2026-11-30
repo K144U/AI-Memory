@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS records (
     short_description TEXT NOT NULL DEFAULT '',
     folder TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
-    excerpt_version TEXT NOT NULL DEFAULT ''
+    excerpt_version TEXT NOT NULL DEFAULT '',
+    source_key TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_records_scope ON records(scope_id);
@@ -184,6 +185,52 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS operation_metrics (
+    metric_id TEXT PRIMARY KEY,
+    recorded_at TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    scope_ids_json TEXT NOT NULL,
+    elapsed_ms REAL NOT NULL,
+    request_bytes INTEGER NOT NULL,
+    response_bytes INTEGER NOT NULL,
+    result_count INTEGER,
+    evidence_chars INTEGER,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    estimated_response_tokens INTEGER NOT NULL,
+    provider TEXT,
+    model TEXT,
+    provider_input_tokens INTEGER,
+    provider_output_tokens INTEGER,
+    provider_total_tokens INTEGER,
+    provider_cache_tokens INTEGER,
+    provider_latency_ms REAL,
+    outcome TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_metrics_recorded_op ON operation_metrics(recorded_at, operation);
+CREATE INDEX IF NOT EXISTS idx_metrics_client_recorded ON operation_metrics(client_id, recorded_at);
+
+CREATE TABLE IF NOT EXISTS operation_metrics_daily (
+    day TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    call_count INTEGER NOT NULL DEFAULT 0,
+    ok_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    provider_error_count INTEGER NOT NULL DEFAULT 0,
+    total_elapsed_ms REAL NOT NULL DEFAULT 0.0,
+    total_request_bytes INTEGER NOT NULL DEFAULT 0,
+    total_response_bytes INTEGER NOT NULL DEFAULT 0,
+    total_estimated_response_tokens INTEGER NOT NULL DEFAULT 0,
+    truncated_count INTEGER NOT NULL DEFAULT 0,
+    gemini_calls INTEGER NOT NULL DEFAULT 0,
+    provider_input_tokens INTEGER NOT NULL DEFAULT 0,
+    provider_output_tokens INTEGER NOT NULL DEFAULT 0,
+    provider_total_tokens INTEGER NOT NULL DEFAULT 0,
+    provider_cache_tokens INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, operation)
+);
 """
 
 
@@ -212,6 +259,15 @@ class MemoryIndex:
                 self._conn.execute("ALTER TABLE records ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
             if "excerpt_version" not in rec_cols:
                 self._conn.execute("ALTER TABLE records ADD COLUMN excerpt_version TEXT NOT NULL DEFAULT ''")
+            if "source_key" not in rec_cols:
+                self._conn.execute("ALTER TABLE records ADD COLUMN source_key TEXT")
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_records_scope_source_key
+                ON records(scope_id, source_key)
+                WHERE kind = 'document' AND source_key IS NOT NULL AND archived = 0
+                """
+            )
             self._conn.commit()
             self._ensure_catalog_backfill()
 
@@ -286,14 +342,15 @@ class MemoryIndex:
         short_desc, _ = extract_short_description(body, kind=kind, metadata=meta)
         tags = extract_tags(meta)
         folder = derive_relative_folder(self._config.vault_dir, file_path)
+        source_key = meta.get("source_key") if isinstance(meta.get("source_key"), str) and meta.get("source_key").strip() else None
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO records(
                     id, kind, record_type, scope_id, project_id, title, status, origin,
                     revision, file_path, content_hash, archived, recorded_at, updated_at,
-                    metadata_json, body_text, short_description, folder, tags_json, excerpt_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metadata_json, body_text, short_description, folder, tags_json, excerpt_version, source_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     kind=excluded.kind,
                     record_type=excluded.record_type,
@@ -313,7 +370,8 @@ class MemoryIndex:
                     short_description=excluded.short_description,
                     folder=excluded.folder,
                     tags_json=excluded.tags_json,
-                    excerpt_version=excluded.excerpt_version
+                    excerpt_version=excluded.excerpt_version,
+                    source_key=excluded.source_key
                 """,
                 (
                     record_id,
@@ -336,6 +394,7 @@ class MemoryIndex:
                     folder,
                     json.dumps(tags, ensure_ascii=False),
                     EXCERPT_VERSION,
+                    source_key,
                 ),
             )
             self._conn.execute("DELETE FROM records_fts WHERE id = ?", (record_id,))
@@ -383,6 +442,22 @@ class MemoryIndex:
     def get_record(self, record_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
+            if not row:
+                return None
+            return self._row_to_record(row)
+
+    def find_document_by_source_key(self, scope_id: str, source_key: str) -> dict[str, Any] | None:
+        """Find an active (non-archived) document uniquely by (scope_id, source_key)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM records
+                WHERE kind = 'document' AND lower(scope_id) = lower(?) AND source_key = ? AND archived = 0
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (scope_id, source_key),
+            ).fetchone()
             if not row:
                 return None
             return self._row_to_record(row)
@@ -505,6 +580,85 @@ class MemoryIndex:
             rec["excerpt"] = row["excerpt"]
             out.append(rec)
         return out
+
+    def search_records_for_answer(
+        self,
+        *,
+        terms: list[str],
+        permitted_scopes: list[str],
+        kinds: list[str] | None = None,
+        project_id: str | None = None,
+        include_archived: bool = False,
+        limit: int = 6,
+    ) -> list[dict[str, Any]]:
+        """
+        Scope-first SQLite FTS5 search for answer_memory supporting multiple kinds and
+        AND-first / OR-fallback lexical matching ordered by BM25.
+        """
+        if not permitted_scopes or not terms:
+            return []
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+
+        scope_sql, scope_params = self._scope_sql_clause(permitted_scopes, col="r.scope_id")
+        if scope_sql:
+            where_clauses.append(scope_sql)
+            params.extend(scope_params)
+
+        if kinds:
+            placeholders = ", ".join("?" for _ in kinds)
+            where_clauses.append(f"r.kind IN ({placeholders})")
+            params.extend(kinds)
+        if project_id:
+            where_clauses.append("r.project_id = ?")
+            params.append(project_id)
+        if not include_archived:
+            where_clauses.append("r.archived = 0")
+
+        clean_tokens = [t.replace('"', "").strip() for t in terms if t.replace('"', "").strip()]
+        if not clean_tokens:
+            return []
+
+        seen_ids: set[str] = set()
+        results: list[dict[str, Any]] = []
+
+        exprs = [" AND ".join(f'"{t}"*' for t in clean_tokens)]
+        if len(clean_tokens) > 1:
+            exprs.append(" OR ".join(f'"{t}"*' for t in clean_tokens))
+
+        with self._lock:
+            for fts_expr in exprs:
+                if len(results) >= limit:
+                    break
+                sql_where = " AND ".join(["records_fts MATCH ?"] + where_clauses)
+                try:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT r.*, snippet(records_fts, 2, '[', ']', '...', 24) AS excerpt,
+                               bm25(records_fts) AS bm25_score
+                        FROM records_fts
+                        JOIN records r ON r.id = records_fts.id
+                        WHERE {sql_where}
+                        ORDER BY bm25(records_fts), r.updated_at DESC, r.id ASC
+                        LIMIT ?
+                        """,
+                        [fts_expr, *params, limit],
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                for row in rows:
+                    rid = row["id"]
+                    if rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                    rec = self._row_to_record(row)
+                    rec["excerpt"] = row["excerpt"]
+                    rec["bm25_score"] = row["bm25_score"]
+                    results.append(rec)
+                    if len(results) >= limit:
+                        break
+        return results
 
     def get_relations(self, record_id: str) -> list[dict[str, str]]:
         with self._lock:
@@ -1432,9 +1586,365 @@ class MemoryIndex:
             "short_description": row["short_description"] if "short_description" in keys else "",
             "folder": row["folder"] if "folder" in keys else None,
             "tags": json.loads(row["tags_json"]) if "tags_json" in keys and row["tags_json"] else [],
+            "source_key": row["source_key"] if "source_key" in keys else None,
             "metadata": json.loads(row["metadata_json"]),
             "body": row["body_text"],
         }
+
+    # -- Privacy-Safe Operation Metrics & Retention (WP4) ---------------------
+
+    def record_operation_metric(
+        self,
+        *,
+        metric_id: str,
+        recorded_at: str,
+        operation: str,
+        client_id: str,
+        scope_ids: list[str],
+        elapsed_ms: float,
+        request_bytes: int,
+        response_bytes: int,
+        result_count: int | None = None,
+        evidence_chars: int | None = None,
+        truncated: bool = False,
+        estimated_response_tokens: int = 0,
+        provider: str | None = None,
+        model: str | None = None,
+        provider_input_tokens: int | None = None,
+        provider_output_tokens: int | None = None,
+        provider_total_tokens: int | None = None,
+        provider_cache_tokens: int | None = None,
+        provider_latency_ms: float | None = None,
+        outcome: str = "ok",
+    ) -> None:
+        """Append one content-free operational metric row into SQLite."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO operation_metrics(
+                    metric_id, recorded_at, operation, client_id, scope_ids_json,
+                    elapsed_ms, request_bytes, response_bytes, result_count, evidence_chars,
+                    truncated, estimated_response_tokens, provider, model,
+                    provider_input_tokens, provider_output_tokens, provider_total_tokens,
+                    provider_cache_tokens, provider_latency_ms, outcome
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    metric_id,
+                    recorded_at,
+                    operation,
+                    client_id,
+                    json.dumps(sorted(set(scope_ids)), ensure_ascii=False),
+                    round(float(elapsed_ms), 3),
+                    int(request_bytes),
+                    int(response_bytes),
+                    int(result_count) if result_count is not None else None,
+                    int(evidence_chars) if evidence_chars is not None else None,
+                    1 if truncated else 0,
+                    int(estimated_response_tokens),
+                    provider,
+                    model,
+                    int(provider_input_tokens) if provider_input_tokens is not None else None,
+                    int(provider_output_tokens) if provider_output_tokens is not None else None,
+                    int(provider_total_tokens) if provider_total_tokens is not None else None,
+                    int(provider_cache_tokens) if provider_cache_tokens is not None else None,
+                    round(float(provider_latency_ms), 3) if provider_latency_ms is not None else None,
+                    outcome,
+                ),
+            )
+            self._conn.commit()
+
+    def compact_operation_metrics(self, *, cutoff_iso: str) -> dict[str, int]:
+        """Aggregate raw metric rows older than `cutoff_iso` into daily rollups and delete expired raw rows."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM operation_metrics WHERE recorded_at < ?",
+                (cutoff_iso,),
+            ).fetchall()
+            if not rows:
+                return {"compacted_rows": 0, "daily_buckets_updated": 0}
+
+            buckets: dict[tuple[str, str], dict[str, Any]] = {}
+            for r in rows:
+                day = str(r["recorded_at"])[:10]
+                op = str(r["operation"])
+                b = buckets.setdefault(
+                    (day, op),
+                    {
+                        "call_count": 0,
+                        "ok_count": 0,
+                        "error_count": 0,
+                        "provider_error_count": 0,
+                        "total_elapsed_ms": 0.0,
+                        "total_request_bytes": 0,
+                        "total_response_bytes": 0,
+                        "total_estimated_response_tokens": 0,
+                        "truncated_count": 0,
+                        "gemini_calls": 0,
+                        "provider_input_tokens": 0,
+                        "provider_output_tokens": 0,
+                        "provider_total_tokens": 0,
+                        "provider_cache_tokens": 0,
+                    },
+                )
+                b["call_count"] += 1
+                if r["outcome"] == "ok":
+                    b["ok_count"] += 1
+                else:
+                    b["error_count"] += 1
+                if r["outcome"] == "provider_error":
+                    b["provider_error_count"] += 1
+                b["total_elapsed_ms"] += float(r["elapsed_ms"] or 0.0)
+                b["total_request_bytes"] += int(r["request_bytes"] or 0)
+                b["total_response_bytes"] += int(r["response_bytes"] or 0)
+                b["total_estimated_response_tokens"] += int(r["estimated_response_tokens"] or 0)
+                b["truncated_count"] += int(r["truncated"] or 0)
+                if r["provider"] == "gemini":
+                    b["gemini_calls"] += 1
+                b["provider_input_tokens"] += int(r["provider_input_tokens"] or 0)
+                b["provider_output_tokens"] += int(r["provider_output_tokens"] or 0)
+                b["provider_total_tokens"] += int(r["provider_total_tokens"] or 0)
+                b["provider_cache_tokens"] += int(r["provider_cache_tokens"] or 0)
+
+            for (day, op), b in buckets.items():
+                self._conn.execute(
+                    """
+                    INSERT INTO operation_metrics_daily(
+                        day, operation, call_count, ok_count, error_count, provider_error_count,
+                        total_elapsed_ms, total_request_bytes, total_response_bytes,
+                        total_estimated_response_tokens, truncated_count, gemini_calls,
+                        provider_input_tokens, provider_output_tokens, provider_total_tokens, provider_cache_tokens
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day, operation) DO UPDATE SET
+                        call_count = call_count + excluded.call_count,
+                        ok_count = ok_count + excluded.ok_count,
+                        error_count = error_count + excluded.error_count,
+                        provider_error_count = provider_error_count + excluded.provider_error_count,
+                        total_elapsed_ms = total_elapsed_ms + excluded.total_elapsed_ms,
+                        total_request_bytes = total_request_bytes + excluded.total_request_bytes,
+                        total_response_bytes = total_response_bytes + excluded.total_response_bytes,
+                        total_estimated_response_tokens = total_estimated_response_tokens + excluded.total_estimated_response_tokens,
+                        truncated_count = truncated_count + excluded.truncated_count,
+                        gemini_calls = gemini_calls + excluded.gemini_calls,
+                        provider_input_tokens = provider_input_tokens + excluded.provider_input_tokens,
+                        provider_output_tokens = provider_output_tokens + excluded.provider_output_tokens,
+                        provider_total_tokens = provider_total_tokens + excluded.provider_total_tokens,
+                        provider_cache_tokens = provider_cache_tokens + excluded.provider_cache_tokens
+                    """,
+                    (
+                        day,
+                        op,
+                        b["call_count"],
+                        b["ok_count"],
+                        b["error_count"],
+                        b["provider_error_count"],
+                        b["total_elapsed_ms"],
+                        b["total_request_bytes"],
+                        b["total_response_bytes"],
+                        b["total_estimated_response_tokens"],
+                        b["truncated_count"],
+                        b["gemini_calls"],
+                        b["provider_input_tokens"],
+                        b["provider_output_tokens"],
+                        b["provider_total_tokens"],
+                        b["provider_cache_tokens"],
+                    ),
+                )
+            self._conn.execute("DELETE FROM operation_metrics WHERE recorded_at < ?", (cutoff_iso,))
+            self._conn.commit()
+            return {"compacted_rows": len(rows), "daily_buckets_updated": len(buckets)}
+
+    def query_usage_metrics(
+        self,
+        *,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        operation: str | None = None,
+        interval: str = "total",
+    ) -> dict[str, Any]:
+        """Return privacy-safe aggregate operational metrics (never per-query details or content)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if date_from:
+            clauses.append("recorded_at >= ?")
+            params.append(date_from)
+        if date_to:
+            # Inclusive end-of-day when YYYY-MM-DD is supplied
+            end_val = f"{date_to}T23:59:59Z" if len(date_to) == 10 else date_to
+            clauses.append("recorded_at <= ?")
+            params.append(end_val)
+        if operation:
+            clauses.append("operation = ?")
+            params.append(operation)
+
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        daily_clauses: list[str] = []
+        daily_params: list[Any] = []
+        if date_from:
+            daily_clauses.append("day >= ?")
+            daily_params.append(date_from[:10])
+        if date_to:
+            daily_clauses.append("day <= ?")
+            daily_params.append(date_to[:10])
+        if operation:
+            daily_clauses.append("operation = ?")
+            daily_params.append(operation)
+        daily_where = (" WHERE " + " AND ".join(daily_clauses)) if daily_clauses else ""
+
+        with self._lock:
+            raw_rows = self._conn.execute(
+                f"SELECT * FROM operation_metrics{where_sql} ORDER BY recorded_at ASC", params
+            ).fetchall()
+            daily_rows = self._conn.execute(
+                f"SELECT * FROM operation_metrics_daily{daily_where} ORDER BY day ASC", daily_params
+            ).fetchall()
+
+        latencies = sorted(float(r["elapsed_ms"] or 0.0) for r in raw_rows)
+
+        def _pct(vals: list[float], p: float) -> float:
+            if not vals:
+                return 0.0
+            idx = min(len(vals) - 1, max(0, int(round((p / 100.0) * (len(vals) - 1)))))
+            return round(vals[idx], 3)
+
+        total_calls = 0
+        ok_count = 0
+        error_count = 0
+        provider_error_count = 0
+        total_elapsed = 0.0
+        total_req_bytes = 0
+        total_resp_bytes = 0
+        total_est_tokens = 0
+        truncated_count = 0
+        gemini_calls = 0
+        prov_in: int | None = None
+        prov_out: int | None = None
+        prov_tot: int | None = None
+        prov_cache: int | None = None
+
+        by_op: dict[str, dict[str, Any]] = {}
+        by_day: dict[str, dict[str, Any]] = {}
+
+        def _add_opt(cur: int | None, val: Any) -> int | None:
+            if val is None:
+                return cur
+            return (cur or 0) + int(val)
+
+        for r in raw_rows:
+            op = str(r["operation"])
+            day = str(r["recorded_at"])[:10]
+            total_calls += 1
+            is_ok = r["outcome"] == "ok"
+            ok_count += 1 if is_ok else 0
+            error_count += 0 if is_ok else 1
+            if r["outcome"] == "provider_error":
+                provider_error_count += 1
+            total_elapsed += float(r["elapsed_ms"] or 0.0)
+            total_req_bytes += int(r["request_bytes"] or 0)
+            total_resp_bytes += int(r["response_bytes"] or 0)
+            total_est_tokens += int(r["estimated_response_tokens"] or 0)
+            truncated_count += int(r["truncated"] or 0)
+            if r["provider"] == "gemini":
+                gemini_calls += 1
+            prov_in = _add_opt(prov_in, r["provider_input_tokens"])
+            prov_out = _add_opt(prov_out, r["provider_output_tokens"])
+            prov_tot = _add_opt(prov_tot, r["provider_total_tokens"])
+            prov_cache = _add_opt(prov_cache, r["provider_cache_tokens"])
+
+            ob = by_op.setdefault(op, {"call_count": 0, "error_count": 0, "total_response_bytes": 0, "truncated_count": 0})
+            ob["call_count"] += 1
+            ob["error_count"] += 0 if is_ok else 1
+            ob["total_response_bytes"] += int(r["response_bytes"] or 0)
+            ob["truncated_count"] += int(r["truncated"] or 0)
+
+            db = by_day.setdefault(day, {"call_count": 0, "error_count": 0, "total_response_bytes": 0, "gemini_calls": 0})
+            db["call_count"] += 1
+            db["error_count"] += 0 if is_ok else 1
+            db["total_response_bytes"] += int(r["response_bytes"] or 0)
+            db["gemini_calls"] += 1 if r["provider"] == "gemini" else 0
+
+        for d in daily_rows:
+            op = str(d["operation"])
+            day = str(d["day"])
+            c = int(d["call_count"])
+            total_calls += c
+            ok_count += int(d["ok_count"])
+            error_count += int(d["error_count"])
+            provider_error_count += int(d["provider_error_count"])
+            total_elapsed += float(d["total_elapsed_ms"])
+            total_req_bytes += int(d["total_request_bytes"])
+            total_resp_bytes += int(d["total_response_bytes"])
+            total_est_tokens += int(d["total_estimated_response_tokens"])
+            truncated_count += int(d["truncated_count"])
+            gemini_calls += int(d["gemini_calls"])
+            if d["gemini_calls"]:
+                prov_in = _add_opt(prov_in, d["provider_input_tokens"])
+                prov_out = _add_opt(prov_out, d["provider_output_tokens"])
+                prov_tot = _add_opt(prov_tot, d["provider_total_tokens"])
+                prov_cache = _add_opt(prov_cache, d["provider_cache_tokens"])
+
+            ob = by_op.setdefault(op, {"call_count": 0, "error_count": 0, "total_response_bytes": 0, "truncated_count": 0})
+            ob["call_count"] += c
+            ob["error_count"] += int(d["error_count"])
+            ob["total_response_bytes"] += int(d["total_response_bytes"])
+            ob["truncated_count"] += int(d["truncated_count"])
+
+            db = by_day.setdefault(day, {"call_count": 0, "error_count": 0, "total_response_bytes": 0, "gemini_calls": 0})
+            db["call_count"] += c
+            db["error_count"] += int(d["error_count"])
+            db["total_response_bytes"] += int(d["total_response_bytes"])
+            db["gemini_calls"] += int(d["gemini_calls"])
+
+        avg_resp = round(total_resp_bytes / total_calls, 2) if total_calls else 0.0
+        avg_req = round(total_req_bytes / total_calls, 2) if total_calls else 0.0
+        avg_est_tok = round(total_est_tokens / total_calls, 2) if total_calls else 0.0
+        trunc_rate = round(truncated_count / total_calls, 4) if total_calls else 0.0
+        avg_lat = round(total_elapsed / total_calls, 3) if total_calls else 0.0
+
+        result: dict[str, Any] = {
+            "call_count": total_calls,
+            "ok_count": ok_count,
+            "error_count": error_count,
+            "provider_error_count": provider_error_count,
+            "latency_ms": {
+                "p50": _pct(latencies, 50),
+                "p95": _pct(latencies, 95),
+                "avg": avg_lat,
+            },
+            "avg_request_bytes": avg_req,
+            "avg_response_bytes": avg_resp,
+            "total_response_bytes": total_resp_bytes,
+            "estimated_response_tokens_approx": {
+                "total": total_est_tokens,
+                "avg": avg_est_tok,
+                "method": "utf8_bytes_div_4_approx",
+                "is_estimate": True,
+            },
+            "provider_usage": {
+                "gemini_calls": gemini_calls,
+                "input_tokens": prov_in,
+                "output_tokens": prov_out,
+                "total_tokens": prov_tot,
+                "cache_tokens": prov_cache,
+            },
+            "truncation_rate": trunc_rate,
+            "by_operation": {
+                op: {
+                    "call_count": vals["call_count"],
+                    "error_count": vals["error_count"],
+                    "avg_response_bytes": round(vals["total_response_bytes"] / vals["call_count"], 2)
+                    if vals["call_count"]
+                    else 0.0,
+                    "truncation_rate": round(vals["truncated_count"] / vals["call_count"], 4)
+                    if vals["call_count"]
+                    else 0.0,
+                }
+                for op, vals in sorted(by_op.items())
+            },
+        }
+        if interval == "day":
+            result["by_day"] = [{"day": day, **vals} for day, vals in sorted(by_day.items())]
+        return result
 
 
 def scope_permitted(record_scope: str, allowed_scopes: list[str]) -> bool:

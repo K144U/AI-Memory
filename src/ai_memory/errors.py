@@ -17,6 +17,19 @@ ERROR_CODES = frozenset(
         "source_conflict",
         "temporarily_unavailable",
         "processing_failed",
+        # Retrieval, document sync, answering & telemetry codes
+        "invalid_detail_level",
+        "invalid_query",
+        "document_processing",
+        "document_extraction_failed",
+        "document_cursor_invalid",
+        "answer_provider_unavailable",
+        "external_processing_not_allowed",
+        "answer_validation_failed",
+        "source_key_invalid",
+        "document_hash_mismatch",
+        "document_revision_conflict",
+        "metrics_forbidden",
     }
 )
 
@@ -65,4 +78,16 @@ _DEFAULT_HTTP_STATUS: dict[str, int] = {
     "source_conflict": 409,
     "temporarily_unavailable": 503,
     "processing_failed": 500,
+    "invalid_detail_level": 400,
+    "invalid_query": 400,
+    "document_processing": 503,
+    "document_extraction_failed": 422,
+    "document_cursor_invalid": 400,
+    "answer_provider_unavailable": 503,
+    "external_processing_not_allowed": 403,
+    "answer_validation_failed": 500,
+    "source_key_invalid": 400,
+    "document_hash_mismatch": 400,
+    "document_revision_conflict": 409,
+    "metrics_forbidden": 403,
 }

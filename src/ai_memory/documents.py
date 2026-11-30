@@ -7,20 +7,109 @@ import re
 import shutil
 import subprocess
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .config import MemoryConfig
+from .errors import MemoryServiceError
 from .ids import utc_now_iso
-from .storage import atomic_write_json, ensure_within
+from .storage import atomic_write_bytes, atomic_write_json, ensure_within
 
 MAX_EXTRACTION_TIMEOUT_SECS = 30
 MAX_OCR_PAGES = 20
 MAX_EXCERPT_CHARS_IN_NOTE = 20_000
+MAX_CACHED_TEXT_CHARS = 200_000
+DEFAULT_READ_DOC_MAX_CHARS = 8_000
+MAX_READ_DOC_MAX_CHARS = 20_000
+MAX_READ_DOC_UTF8_BYTES = 65_536
+
+_SOURCE_KEY_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,179}$")
+
+
+def normalize_source_key(raw_key: str | None) -> str:
+    """Validate and normalize a relative POSIX source_key for sync_document."""
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        raise MemoryServiceError("source_key_invalid", "source_key must be a non-empty relative POSIX path")
+    if "\\" in raw_key or "\x00" in raw_key or any(ord(ch) < 32 for ch in raw_key):
+        raise MemoryServiceError("source_key_invalid", "source_key contains forbidden characters")
+    if raw_key.startswith("/") or re.match(r"^[A-Za-z]:", raw_key):
+        raise MemoryServiceError("source_key_invalid", "source_key must be relative, not an absolute path")
+    cleaned = raw_key.strip()
+    if len(cleaned) > 512:
+        raise MemoryServiceError("source_key_invalid", "source_key exceeds max length (512)")
+    parts = [p for p in PurePosixPath(cleaned).parts if p not in ("", ".")]
+    if not parts or len(parts) > 8:
+        raise MemoryServiceError("source_key_invalid", "source_key must have between 1 and 8 path segments")
+    for seg in parts:
+        if seg in (".", "..") or not _SOURCE_KEY_SEG_RE.match(seg):
+            raise MemoryServiceError("source_key_invalid", f"Invalid source_key segment: '{seg}'")
+    return "/".join(parts)
 
 
 def extraction_cache_path(config: MemoryConfig, doc_id: str) -> Path:
     return ensure_within(config.runtime_dir, config.runtime_dir / "extractions" / f"{doc_id}.json")
+
+
+def read_extraction_cache(config: MemoryConfig, doc_id: str) -> dict[str, Any] | None:
+    """Load bounded extraction cache JSON for a document if present."""
+    path = extraction_cache_path(config, doc_id)
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def invalidate_extraction_cache(config: MemoryConfig, doc_id: str) -> bool:
+    """Remove any cached extraction output so updated document bytes are re-extracted cleanly."""
+    path = extraction_cache_path(config, doc_id)
+    if path.is_file():
+        path.unlink()
+        return True
+    return False
+
+
+def archive_attachment_revision(
+    config: MemoryConfig, *, doc_id: str, revision: int, original_attachment_path: str | None
+) -> Path | None:
+    """Preserve prior document binary bytes inside records/revisions/<doc_id>/ for recovery and forget cleanup."""
+    if not original_attachment_path:
+        return None
+    att_path = ensure_within(config.records_dir, config.records_dir / original_attachment_path)
+    if not att_path.is_file():
+        return None
+    rev_dir = ensure_within(config.records_dir, config.records_dir / "revisions" / doc_id)
+    rev_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = rev_dir / f"att_rev_{revision:04d}{att_path.suffix}"
+    if not snap_path.exists():
+        atomic_write_bytes(snap_path, att_path.read_bytes())
+    return snap_path
+
+
+def slice_text_bounded(
+    text: str, *, offset: int, max_chars: int, max_utf8_bytes: int = MAX_READ_DOC_UTF8_BYTES
+) -> tuple[str, int, bool]:
+    """Slice text from `offset` on Unicode code-point boundaries respecting both char and UTF-8 byte caps."""
+    if offset < 0:
+        offset = 0
+    if offset >= len(text):
+        return "", len(text), False
+    chunk = text[offset : offset + max_chars]
+    encoded = chunk.encode("utf-8")
+    if len(encoded) > max_utf8_bytes:
+        # Shrink safely on code-point boundary
+        lo, hi = 0, len(chunk)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(chunk[:mid].encode("utf-8")) <= max_utf8_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        chunk = chunk[:lo]
+    next_offset = offset + len(chunk)
+    return chunk, next_offset, next_offset < len(text)
 
 
 def delete_document_artifacts(
@@ -66,7 +155,7 @@ def extract_document_content(
 
     if media_type.startswith("text/") or att_path.suffix.lower() in (".txt", ".md", ".csv", ".json"):
         try:
-            text = att_path.read_text(encoding="utf-8", errors="replace")[:MAX_EXCERPT_CHARS_IN_NOTE]
+            text = att_path.read_text(encoding="utf-8", errors="replace")[:MAX_CACHED_TEXT_CHARS]
             result = {
                 "doc_id": doc_id,
                 "extraction_status": "extracted",

@@ -22,6 +22,17 @@ class MemoryConfig:
     max_attachment_bytes: int = 25 * 1024 * 1024  # 25 MiB
     http_host: str = "127.0.0.1"
     http_port: int = 8765
+    compact_open_context_max_bytes: int = 8_000
+    compact_catalog_limit: int = 8
+    expanded_open_context_max_bytes: int = 16_000
+    expanded_catalog_limit: int = 30
+    answer_default_limit: int = 6
+    answer_max_limit: int = 10
+    answer_default_evidence_chars: int = 12_000
+    answer_max_evidence_chars: int = 24_000
+    answer_max_response_chars: int = 1_500
+    metrics_retention_days: int = 30
+    gemini_answer_scopes: tuple[str, ...] = ()
 
     @property
     def vault_dir(self) -> Path:
@@ -81,10 +92,15 @@ class MemoryConfig:
         else:
             # src/ai_memory/config.py -> repo root is 2 parents up from src
             resolved_repo = Path(__file__).resolve().parents[2]
+        raw_answer_scopes = os.environ.get("AI_MEMORY_GEMINI_ANSWER_SCOPES", "")
+        answer_scopes = tuple(s.strip().lower() for s in raw_answer_scopes.split(",") if s.strip())
+        retention_days = int(os.environ.get("AI_MEMORY_METRICS_RETENTION_DAYS", "30"))
         return cls(
             data_root=resolved_data,
             repo_root=resolved_repo,
             timezone=os.environ.get("AI_MEMORY_TIMEZONE", "Asia/Kolkata"),
             http_host=os.environ.get("AI_MEMORY_HOST", "127.0.0.1"),
             http_port=int(os.environ.get("AI_MEMORY_PORT", "8765")),
+            metrics_retention_days=max(1, retention_days),
+            gemini_answer_scopes=answer_scopes,
         )

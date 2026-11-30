@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any
 
@@ -13,18 +14,38 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 SERVER_INSTRUCTIONS = (
     "Portable AI Memory Service. Follow this mandatory lifecycle on every session:\n"
-    "1. Call `open_context` FIRST to get `context_id`, permitted scopes, inline rules, and a compact `catalog` map. "
-    "Use `catalog_page` or `search_memory` for broader discovery, then `read_page` / `read_records` only for selected relevant IDs. "
-    "Do NOT recursively call `vault_list` for routine context discovery.\n"
-    "2. Whenever the user shares facts, temporary activities/experiments, preferences, decisions, or task/reminder requests, "
+    "1. Call `open_context` FIRST (defaults to compact <=8 KiB). Use `answer_memory` for cited answers, "
+    "or `catalog_page`/`search_memory` for discovery, then `read_page`/`read_records`/`read_document` only for selected IDs. "
+    "Do NOT recursively call `vault_list` for routine discovery.\n"
+    "2. Whenever the user shares facts, temporary activities, preferences, decisions, or tasks, "
     "start a session with `start_session` and call `append_events` with the FULL accessible user message verbatim "
-    "(never drop a clause; use field `speaker: 'user'`, NOT `role`).\n"
-    "3. Persist EVERY distinct item citing the captured `evt_*` ID in `sources: [{\"record_id\": \"evt_...\", \"quote\": \"...\"}]`:\n"
-    "   - Temporary activity/experiment (e.g. 'trying Go this weekend') -> `create_memory` with `type: 'state'`, `origin: 'explicit_user_statement'`, and `valid_from`/`valid_until` (YYYY-MM-DD) when a window is stated (never a lasting `preference`).\n"
-    "   - Actionable task/reminder -> `create_task` with `origin: 'explicit_user_statement'` (or `origin: 'assistant_proposal'`, `proposal: true`, `status: 'inbox'` for assistant suggestions).\n"
-    "   - Assistant suggestions are NEVER `origin: 'explicit_user_statement'` or accepted `current` decisions.\n"
-    "4. Always pass a unique `idempotency_key` on every mutating call.\n"
-    "5. Always call `end_session(session_id=...)` before finishing a write/capture turn so consolidation and handoff run."
+    "(use `speaker: 'user'`, NOT `role`).\n"
+    "3. Persist EVERY distinct item citing `evt_*` in `sources: [{\"record_id\": \"evt_...\", \"quote\": \"...\"}]`:\n"
+    "   - Temporary activity/experiment -> `create_memory` with `type: 'state'`, `origin: 'explicit_user_statement'` (never `preference`).\n"
+    "   - Actionable task/reminder -> `create_task` with `origin: 'explicit_user_statement'` (assistant suggestions use `origin: 'assistant_proposal'`, `proposal: true`, `status: 'inbox'`).\n"
+    "4. Use `sync_document` for idempotent local-to-MCP Markdown file sync by stable `(scope_id, source_key)`.\n"
+    "5. Pass a unique `idempotency_key` on every write and always call `end_session(session_id=...)` when finishing."
+)
+
+EVERYDAY_TOOL_NAMES = frozenset(
+    {
+        "open_context",
+        "answer_memory",
+        "search_memory",
+        "catalog_page",
+        "read_page",
+        "read_records",
+        "read_document",
+        "start_session",
+        "append_events",
+        "end_session",
+        "create_memory",
+        "update_memory",
+        "create_task",
+        "update_task",
+        "ingest_document",
+        "sync_document",
+    }
 )
 
 _SOURCE_ITEM_SCHEMA: dict[str, Any] = {
@@ -103,11 +124,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Optional subset of scopes to request (intersected with credential permissions).",
                 },
                 "project_id": {"type": "string"},
+                "detail_level": {
+                    "type": "string",
+                    "enum": ["compact", "expanded"],
+                    "default": "compact",
+                    "description": "Startup payload density: 'compact' (default, <=8 KiB) or 'expanded' (legacy caps).",
+                },
                 "catalog_limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 50,
-                    "description": "Optional max remaining catalog entries on startup page (default 30, max 50).",
+                    "description": "Optional max remaining catalog entries on startup page (default 8 compact / 30 expanded, max 50).",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 4096,
+                    "maximum": 24000,
+                    "description": "Optional UTF-8 byte cap for startup payload (default 8000 compact / 16000 expanded).",
                 },
                 "include_note_catalog": {
                     "type": "boolean",
@@ -196,6 +229,27 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "scopes": {"type": "array", "items": {"type": "string"}},
                 "include_archived": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+        },
+    },
+    {
+        "name": "answer_memory",
+        "description": "Local-first grounded question answering over scope-authorized memories, tasks, projects, and extracted documents with verifiable citations. Optional provider='gemini' requires explicit server scope approval.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["context_id", "query"],
+            "properties": {
+                "context_id": {"type": "string"},
+                "query": {"type": "string", "maxLength": 500},
+                "scopes": {"type": "array", "items": {"type": "string"}},
+                "project_id": {"type": ["string", "null"]},
+                "kinds": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["memory", "task", "project", "document", "session", "note"]},
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 6},
+                "max_evidence_chars": {"type": "integer", "minimum": 256, "maximum": 24000, "default": 12000},
+                "provider": {"type": "string", "enum": ["local", "gemini"], "default": "local"},
             },
         },
     },
@@ -375,6 +429,44 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "read_document",
+        "description": "Read bounded extracted text pages of an authorized document by doc_* ID with 1-based pagination and continuation cursors. Never accepts filesystem paths.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["context_id", "document_id"],
+            "properties": {
+                "context_id": {"type": "string"},
+                "document_id": {"type": "string", "description": "Existing document ID (doc_...)."},
+                "page": {"type": "integer", "minimum": 1, "description": "1-based page number (mutually exclusive with cursor)."},
+                "max_chars": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 8000},
+                "cursor": {"type": ["string", "null"], "description": "Opaque continuation cursor from a prior read_document response."},
+            },
+        },
+    },
+    {
+        "name": "sync_document",
+        "description": "Idempotently create or update a document by stable (scope_id, source_key) identity. Unchanged SHA-256 is a no-op; changed bytes preserve revision history and re-queue extraction.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["context_id", "idempotency_key", "scope_id", "source_key", "original_filename", "media_type", "content_base64"],
+            "properties": {
+                "context_id": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+                "scope_id": {"type": "string"},
+                "project_id": {"type": ["string", "null"]},
+                "source_key": {"type": "string", "description": "Relative POSIX sync identifier (e.g. 'fitness-agent/plans/training.md')."},
+                "original_filename": {"type": "string"},
+                "title": {"type": "string"},
+                "folder": {"type": "string"},
+                "media_type": {"type": "string"},
+                "sha256": {"type": "string", "description": "Optional expected lowercase hex SHA-256 of decoded content."},
+                "content_base64": {"type": "string"},
+                "mode": {"type": "string", "enum": ["create_or_update", "if_match_revision"], "default": "create_or_update"},
+                "if_match_revision": {"type": ["integer", "null"], "minimum": 1},
+            },
+        },
+    },
+    {
         "name": "end_session",
         "description": "Close an open capture session, optionally append final events, and enqueue background consolidation. Always call this before finishing a write/capture turn.",
         "inputSchema": {
@@ -447,6 +539,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "usage_metrics",
+        "description": "Owner/admin-only aggregate usage telemetry (call counts, p50/p95 latency, bytes, labeled approximate tokens, provider usage, truncation rate). Never exposes query or memory content.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["context_id"],
+            "properties": {
+                "context_id": {"type": "string"},
+                "date_from": {"type": "string", "description": "Optional inclusive ISO date or UTC timestamp."},
+                "date_to": {"type": "string", "description": "Optional inclusive ISO date or UTC timestamp."},
+                "operation": {"type": "string", "description": "Optional single operation name filter."},
+                "interval": {"type": "string", "enum": ["total", "day"], "default": "total"},
+                "run_compaction": {"type": "boolean", "default": False},
+                "retention_days": {"type": "integer", "minimum": 0},
+            },
+        },
+    },
 ]
 
 
@@ -473,7 +582,21 @@ for _name, _description, _required, _fields in [
             "properties": {k: _VAULT_FIELDS[k] for k in ["context_id", *(["idempotency_key"] if "idempotency_key" in _required else []), *_fields]}}})
 
 
-def handle_jsonrpc(core: MemoryCore, client: ClientIdentity, request: dict[str, Any]) -> dict[str, Any] | None:
+def get_tool_definitions(profile: str | None = None) -> list[dict[str, Any]]:
+    """Return MCP tool definitions for the requested exposure profile ('full'|'admin'|'everyday')."""
+    selected = (profile or os.environ.get("AI_MEMORY_MCP_TOOL_PROFILE") or "full").strip().lower()
+    if selected == "everyday":
+        return [t for t in TOOL_DEFINITIONS if t["name"] in EVERYDAY_TOOL_NAMES]
+    return list(TOOL_DEFINITIONS)
+
+
+def handle_jsonrpc(
+    core: MemoryCore,
+    client: ClientIdentity,
+    request: dict[str, Any],
+    *,
+    tool_profile: str | None = None,
+) -> dict[str, Any] | None:
     """Process one MCP JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
     req_id = request.get("id")
     method = request.get("method")
@@ -498,7 +621,7 @@ def handle_jsonrpc(core: MemoryCore, client: ClientIdentity, request: dict[str, 
         }
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_tool_definitions(tool_profile)}}
 
     if method == "tools/call":
         tool_name = params.get("name")
