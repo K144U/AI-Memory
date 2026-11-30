@@ -27,7 +27,7 @@ $bundle = Join-Path ([IO.Path]::GetTempPath()) "ai-memory-release-$nonce.tgz"
 $remoteBundle = "/tmp/ai-memory-release-$nonce.tgz"
 $remoteInstaller = "/tmp/ai-memory-installer-$nonce.py"
 try {
-    & tar.exe -czf $bundle --exclude=__pycache__ --exclude='*.pyc' --exclude='*.local.ps1' --exclude='*.token' --exclude='*.env' --exclude='*.key' --exclude='*.pem' -C $repo src schemas bootstrap tests scripts pyproject.toml AI-Memory-System-Design.md
+    & tar.exe -czf $bundle --exclude=__pycache__ --exclude='*.pyc' --exclude='*.local.ps1' --exclude='*.token' --exclude='*.env' --exclude='*.key' --exclude='*.pem' -C $repo src schemas bootstrap tests scripts skills docs pyproject.toml README.md AI-Memory-System-Design.md
     if ($LASTEXITCODE -ne 0) { throw 'Release packaging failed.' }
     $sha = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
     & scp -q -o BatchMode=yes $bundle "${RemoteHost}:$remoteBundle"

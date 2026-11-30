@@ -362,6 +362,30 @@ For dedicated Linux hosts running `ai-memory.service` on `127.0.0.1:8765` (with 
 }
 ```
 
+### Using the `ai-memory-lstm` Skill & Syncing Chats
+
+`skills/ai-memory-lstm/` is a portable skill that maintains a user-selected local LSTM-style Markdown folder (`cell_state.md`, `hidden_state.md`, `plans/*.md`, `logs/YYYY-MM.md`, `archive/forget_gate.md`) and syncs only changed files to `ai-memory` via `sync_document`.
+
+#### 1. Install the Skill (Symlink So It Stays Updated With Git)
+- **Antigravity (all workspaces on this machine):**
+  ```bash
+  mkdir -p ~/.gemini/config/skills
+  ln -sfn /path/to/AI-Memory/skills/ai-memory-lstm ~/.gemini/config/skills/ai-memory-lstm
+  ```
+- **Codex CLI / Cursor:**
+  ```bash
+  mkdir -p ~/.agents/skills
+  ln -sfn /path/to/AI-Memory/skills/ai-memory-lstm ~/.agents/skills/ai-memory-lstm
+  ```
+
+#### 2. Sync Any Chat to Your Memory Host (`ghostshell`)
+- **Direct chat sync (memories & tasks via MCP):**
+  > Use the `ai-memory` MCP to save our key facts, decisions, state, and tasks from this chat under the `personal` (or `work` / `shared`) scope. Follow `open_context` → `start_session` → `append_events` → `create_memory`/`create_task` → `end_session`.
+- **LSTM folder + incremental file sync (with `ai-memory-lstm` installed):**
+  > Use the `ai-memory-lstm` skill with `memory_root: ~/Documents/ai-memory-local`, `domain: fitness`, `scope_id: personal`, `sync_mode: manual`. Update my local LSTM files from this chat, then sync only changed files to `ai-memory` using `sync_document`.
+- **Read it back from another agent or machine:**
+  > Use `ai-memory`. Call `open_context`, then use `answer_memory` to summarize my current `<domain>` plan, goals, and recent progress with citations.
+
 ### Backups & Immutable Releases
 
 - **Consistent Backups (`scripts/backup_memory.py`):** Acquires `runtime/write.lock`, takes an online `sqlite3.backup()` snapshot, rejects symlinks, and atomically writes an owner-only (`0700`/`0600`) `.tar.gz` archive outside `AI_MEMORY_HOME`.
