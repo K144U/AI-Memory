@@ -263,7 +263,7 @@ stateDiagram-v2
 AI-Memory/
 ├── src/ai_memory/
 │   ├── core.py                 # MemoryCore unified dispatcher & business logic
-│   ├── mcp_server.py           # MCP JSON-RPC 2.0 adapter & 25 tool schemas
+│   ├── mcp_server.py           # MCP JSON-RPC 2.0 adapter & 29 tool schemas
 │   ├── http_server.py          # Loopback ThreadingHTTPServer (/mcp, /v1/ops, /health, /tui)
 │   ├── cli.py                  # `ai-memory` administration & serving CLI
 │   ├── access.py               # Hashed bearer tokens, scope intersection, authorization
