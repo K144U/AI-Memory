@@ -51,6 +51,9 @@ class MutationJournal:
         self._config.journal_dir.mkdir(parents=True, exist_ok=True)
         self._config.runtime_dir.mkdir(parents=True, exist_ok=True)
         self._lock_file_path = self._config.runtime_dir / "write.lock"
+        # Lookup index for find_by_idempotency: (client_id, idempotency_key) -> journal file names
+        self._idem_index: dict[tuple[str, str], set[str]] = {}
+        self._idem_seen: set[str] = set()
 
     @property
     def lock(self) -> threading.RLock:
@@ -154,12 +157,38 @@ class MutationJournal:
 
     # -- Durable Idempotency Correlation (R09) --------------------------------
 
+    def _refresh_idempotency_index(self) -> None:
+        """Index (client_id, idempotency_key) -> journal files, reading only files not seen before.
+
+        Listing the directory opens no files, so this stays cheap as the journal grows, and entries
+        written by other processes are still picked up. Identity fields never change after an entry
+        is created, so a file only has to be read once to be indexed.
+        """
+        for jpath in self._config.journal_dir.glob("mut_*.json"):
+            name = jpath.name
+            if name in self._idem_seen:
+                continue
+            try:
+                entry = json.loads(jpath.read_text(encoding="utf-8"))
+            except Exception:
+                continue  # unreadable now; retry on the next lookup
+            self._idem_seen.add(name)
+            cid, key = entry.get("client_id"), entry.get("idempotency_key")
+            if cid and key:
+                self._idem_index.setdefault((cid, key), set()).add(name)
+
     def find_by_idempotency(self, client_id: str, idempotency_key: str) -> dict[str, Any] | None:
         """Find any Committed/Projecting/Completed journal entry matching (client_id, idempotency_key)."""
         with self._lock:
-            for jpath in sorted(self._config.journal_dir.glob("mut_*.json"), reverse=True):
+            self._refresh_idempotency_index()
+            for name in sorted(self._idem_index.get((client_id, idempotency_key), ()), reverse=True):
+                jpath = self._config.journal_dir / name
                 try:
                     entry = json.loads(jpath.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    self._idem_index[(client_id, idempotency_key)].discard(name)
+                    self._idem_seen.discard(name)
+                    continue
                 except Exception:
                     continue
                 if entry.get("client_id") == client_id and entry.get("idempotency_key") == idempotency_key:
