@@ -590,10 +590,16 @@ class MemoryIndex:
         project_id: str | None = None,
         include_archived: bool = False,
         limit: int = 6,
+        exclude_inactive: bool = False,
+        as_of_date: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Scope-first SQLite FTS5 search for answer_memory supporting multiple kinds and
         AND-first / OR-fallback lexical matching ordered by BM25.
+
+        With exclude_inactive, records whose claim is no longer current are filtered in SQL
+        before LIMIT: memories marked superseded or retracted, and state memories whose
+        valid_until (YYYY-MM-DD prefix) is before as_of_date.
         """
         if not permitted_scopes or not terms:
             return []
@@ -615,6 +621,15 @@ class MemoryIndex:
             params.append(project_id)
         if not include_archived:
             where_clauses.append("r.archived = 0")
+        if exclude_inactive:
+            where_clauses.append("NOT (r.kind = 'memory' AND r.status IN ('superseded', 'retracted'))")
+            if as_of_date:
+                where_clauses.append(
+                    "NOT (r.kind = 'memory' AND r.record_type = 'state'"
+                    " AND json_extract(r.metadata_json, '$.valid_until') IS NOT NULL"
+                    " AND substr(json_extract(r.metadata_json, '$.valid_until'), 1, 10) < ?)"
+                )
+                params.append(as_of_date[:10])
 
         clean_tokens = [t.replace('"', "").strip() for t in terms if t.replace('"', "").strip()]
         if not clean_tokens:

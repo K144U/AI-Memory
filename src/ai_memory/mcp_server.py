@@ -250,6 +250,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 6},
                 "max_evidence_chars": {"type": "integer", "minimum": 256, "maximum": 24000, "default": 12000},
                 "provider": {"type": "string", "enum": ["local", "gemini"], "default": "local"},
+                "include_history": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also answer from superseded/retracted memories and expired states (for questions about the past).",
+                },
             },
         },
     },

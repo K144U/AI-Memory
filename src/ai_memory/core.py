@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .access import AccessPolicy, ClientIdentity, intersect_scopes, require_scope
 from .answering import (
@@ -1098,6 +1099,14 @@ class MemoryCore:
             intersect_scopes(ctx["allowed_scopes"], filter_scopes) if filter_scopes else list(ctx["allowed_scopes"])
         )
 
+        # By default answer only from claims that are still current: no superseded or retracted
+        # memories and no state memories past valid_until. include_history=True is for questions
+        # about the past ("what did we use before?").
+        include_history = payload.get("include_history", False)
+        if not isinstance(include_history, bool):
+            raise MemoryServiceError("validation_failed", "'include_history' must be a boolean")
+        as_of_date = datetime.now(ZoneInfo(self.config.timezone)).date().isoformat()
+
         # Pre-check external Gemini gate when caller explicitly asks for Gemini
         approved_answer_scopes: tuple[str, ...] = ()
         if provider_name == "gemini":
@@ -1151,6 +1160,8 @@ class MemoryCore:
                     project_id=project_id,
                     include_archived=False,
                     limit=limit,
+                    exclude_inactive=not include_history,
+                    as_of_date=as_of_date,
                 )
             )
         if "note" in kinds and len(candidates) < limit:
@@ -1372,6 +1383,8 @@ class MemoryCore:
                 "failed_document_ids": failed_doc_ids,
                 "elapsed_ms": elapsed_ms,
                 "provider_latency_ms": result.provider_metadata.get("provider_latency_ms"),
+                "history_mode": include_history,
+                "as_of_date": as_of_date,
             },
         }
         if result.usage_metadata:
