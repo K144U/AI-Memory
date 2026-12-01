@@ -139,6 +139,7 @@ class MemoryCore:
         self.provider: ConsolidationProvider = provider or StubConsolidationProvider()
         self.local_answer_provider = LocalExtractiveAnswerProvider()
         self.answer_provider: AnswerProvider | None = answer_provider
+        self._summary_stale = False
 
         # Startup crash recovery before serving content (Design Section 10)
         recovery = self.journal.recover_incomplete()
@@ -156,7 +157,10 @@ class MemoryCore:
         self.index.recover_abandoned_jobs()
 
     def close(self) -> None:
-        self.index.close()
+        try:
+            self.flush_deferred_views()
+        finally:
+            self.index.close()
 
     # -- Unified Logical Dispatcher -------------------------------------------
 
@@ -1629,7 +1633,7 @@ class MemoryCore:
             file_path=target_path,
             raw_hash=content_hash(rendered),
         )
-        self.refresh_derived_views()
+        self.refresh_derived_views(tasks_changed=False, defer_summary=True)
         self.journal.mark_completed(entry["mutation_id"])
         return {"record_id": mem_id, "revision": 1, "mutation_id": entry["mutation_id"], "status": status}
 
@@ -1739,7 +1743,7 @@ class MemoryCore:
             file_path=target_path,
             raw_hash=content_hash(rendered),
         )
-        self.refresh_derived_views()
+        self.refresh_derived_views(tasks_changed=False, defer_summary=True)
         self.journal.mark_completed(entry["mutation_id"])
         return {"record_id": record_id, "revision": meta["revision"], "mutation_id": entry["mutation_id"]}
 
@@ -1840,7 +1844,7 @@ class MemoryCore:
             file_path=target_path,
             raw_hash=content_hash(rendered),
         )
-        self.refresh_derived_views()
+        self.refresh_derived_views(defer_summary=True)
         self.journal.mark_completed(entry["mutation_id"])
         return {
             "record_id": task_id,
@@ -1979,7 +1983,7 @@ class MemoryCore:
             file_path=target_path,
             raw_hash=content_hash(rendered),
         )
-        self.refresh_derived_views()
+        self.refresh_derived_views(defer_summary=True)
         self.journal.mark_completed(entry["mutation_id"])
         return {
             "record_id": record_id,
@@ -2834,8 +2838,37 @@ class MemoryCore:
         self.refresh_derived_views()
         return entry
 
-    def refresh_derived_views(self) -> None:
-        """Regenerate TODAY.md, dynamic per-area TASKS.md dashboards, and SUMMARY.md."""
+    def refresh_derived_views(self, *, tasks_changed: bool = True, defer_summary: bool = False) -> None:
+        """Regenerate TODAY.md, dynamic per-area TASKS.md dashboards, and SUMMARY.md.
+
+        SUMMARY.md scans every record, so rebuilding it on each write makes write latency grow
+        with vault size. Hot write paths pass defer_summary=True: the summary is marked stale and
+        rebuilt by flush_deferred_views() (background worker tick, close, explicit refresh).
+        Writes that cannot change tasks pass tasks_changed=False and skip the task dashboards.
+        """
+        if tasks_changed:
+            self._refresh_task_views()
+        if defer_summary:
+            self._summary_stale = True
+        else:
+            self._write_summary_view()
+
+    def flush_deferred_views(self) -> bool:
+        """Rebuild SUMMARY.md if a deferred write left it stale. Returns True when it rebuilt."""
+        if not getattr(self, "_summary_stale", False):
+            return False
+        with self.journal.mutation_boundary():
+            if not getattr(self, "_summary_stale", False):
+                return False
+            self._write_summary_view()
+        return True
+
+    def _write_summary_view(self) -> None:
+        self._summary_stale = False
+        summary_md = render_owner_summary_markdown(self.index)
+        atomic_write_text(self.config.vault_dir / "SUMMARY.md", summary_md)
+
+    def _refresh_task_views(self) -> None:
         all_tasks = self.index.list_records(kind="task", include_archived=False)
         today_md = render_today_markdown(all_tasks, timezone=self.config.timezone)
         atomic_write_text(self.config.vault_dir / "TODAY.md", today_md)
@@ -2855,9 +2888,6 @@ class MemoryCore:
             area_dir = ensure_within(self.config.vault_dir, self.config.vault_dir / folder_name)
             area_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_text(area_dir / "TASKS.md", render_area_tasks_markdown(folder_name, area_tasks))
-
-        summary_md = render_owner_summary_markdown(self.index)
-        atomic_write_text(self.config.vault_dir / "SUMMARY.md", summary_md)
 
     def run_pending_consolidation(self, *, client: ClientIdentity, ctx: dict[str, Any]) -> list[dict[str, Any]]:
         """Process pending consolidation jobs synchronously (one at a time)."""

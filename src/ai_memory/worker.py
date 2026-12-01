@@ -81,6 +81,8 @@ class BackgroundWorker:
                 outcomes.append(self._process_extract_document(job))
             elif jtype == "consolidate_session":
                 outcomes.append(self._process_consolidate_session(job))
+        # Rebuild SUMMARY.md if writes since the last tick left it stale (deferred, see refresh_derived_views)
+        self._core.flush_deferred_views()
         return outcomes
 
     def _lease_until_iso(self) -> str:

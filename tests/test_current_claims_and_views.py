@@ -1,4 +1,4 @@
-"""Regression tests for answer-time claim currency (superseded / expired)."""
+"""Regression tests for answer-time claim currency (superseded / expired) and deferred SUMMARY.md refresh."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 
 from ai_memory.config import MemoryConfig
 from ai_memory.core import MemoryCore
+from ai_memory.worker import BackgroundWorker
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -88,3 +89,25 @@ def test_include_history_must_be_boolean(h):
     resp = h.core.dispatch(client=h.owner, operation="answer_memory", context_id=h.ctx,
                            payload={"query": "anything", "include_history": "yes"})
     assert not resp["ok"] and resp["error"]["code"] == "validation_failed"
+
+
+def test_memory_writes_defer_summary_and_worker_rebuilds_it(h):
+    summary = h.core.config.vault_dir / "SUMMARY.md"
+    before = summary.read_text(encoding="utf-8") if summary.exists() else ""
+    (evt,) = h.events(["I prefer dark mode."])
+    h.memory(evt, "preference", "Editor theme marker-7f3a", "Prefers dark mode in every editor.")
+    # Deferred: the write itself did not rebuild the summary
+    assert (summary.read_text(encoding="utf-8") if summary.exists() else "") == before
+    assert h.core._summary_stale is True
+    # The worker tick rebuilds it
+    BackgroundWorker(h.core).run_once()
+    assert h.core._summary_stale is False
+    assert "marker-7f3a" in summary.read_text(encoding="utf-8")
+
+
+def test_task_writes_still_update_task_dashboards_immediately(h):
+    (evt,) = h.events(["I need to file the tax return."])
+    h.call("create_task", {"scope_id": "personal", "title": "File tax return marker-9c1d", "body": "File it.",
+                           "status": "next", "origin": "explicit_user_statement",
+                           "sources": [{"record_id": evt}]}, mutate=True)
+    assert "marker-9c1d" in (h.core.config.vault_dir / "TODAY.md").read_text(encoding="utf-8")
