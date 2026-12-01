@@ -69,7 +69,12 @@ def test_skill_manifest_sync_changed_only_retry_conflict_and_no_auto_delete(tmp_
         # Symlink outside root is ignored/refused
         outside = tmp_path / "outside.md"
         outside.write_text("DO_NOT_UPLOAD", encoding="utf-8")
-        (domain_dir / "state" / "escape.md").symlink_to(outside)
+        try:
+            (domain_dir / "state" / "escape.md").symlink_to(outside)
+        except OSError:
+            # Windows without symlink privilege: the rest of the sync contract is still checked;
+            # symlink refusal is covered wherever links can be created (Linux CI, host deploy).
+            pass
 
         sent_calls: list[tuple[str, str]] = []
 
