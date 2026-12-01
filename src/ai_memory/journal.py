@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -19,8 +20,38 @@ from .storage import atomic_write_json, atomic_write_text, ensure_within, is_pro
 
 if os.name != "nt":
     import fcntl
+
+    msvcrt = None  # type: ignore[assignment]
 else:
+    import msvcrt
+
     fcntl = None  # type: ignore[assignment]
+
+_WIN_LOCK_POLL_SECONDS = 0.05
+
+
+def _os_lock_exclusive(lock_file: Any) -> None:
+    """Block until this process holds the exclusive cross-process write lock."""
+    if fcntl is not None:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        return
+    # Windows: lock the first byte of the lock file. LK_NBLCK fails at once when another process
+    # holds the byte, so poll instead of using LK_LOCK, which gives up after about 10 seconds.
+    while True:
+        try:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            time.sleep(_WIN_LOCK_POLL_SECONDS)
+
+
+def _os_unlock(lock_file: Any) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        return
+    lock_file.seek(0)
+    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 @dataclass(frozen=True)
@@ -71,15 +102,12 @@ class MutationJournal:
         outermost entry, preventing nested flock self-deadlock on Linux.
         """
         with self._lock:
-            if fcntl is None:
-                yield
-                return
             acquired_os_lock = False
             if self._os_lock_depth == 0:
                 self._lock_file_path.parent.mkdir(parents=True, exist_ok=True)
                 lf = open(self._lock_file_path, "a+b")
                 try:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                    _os_lock_exclusive(lf)
                 except Exception:
                     lf.close()
                     raise
@@ -94,7 +122,7 @@ class MutationJournal:
                     lf = self._os_lock_file
                     self._os_lock_file = None
                     try:
-                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                        _os_unlock(lf)
                     finally:
                         lf.close()
 

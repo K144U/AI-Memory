@@ -570,6 +570,41 @@ def test_f01_linux_mutation_and_cross_process_lock_no_deadlock(tmp_path):
         core.close()
 
 
+def test_f01_windows_cross_process_lock_blocks_other_process(tmp_path):
+    """F01 (Windows): while one process holds mutation_boundary, another process cannot take the write lock."""
+    import os
+    import subprocess
+    import sys
+
+    if os.name != "nt":
+        pytest.skip("Windows msvcrt lock regression")
+
+    core = MemoryCore(MemoryConfig(data_root=tmp_path / "win-lock-data", repo_root=REPO))
+    lock_probe = (
+        "import msvcrt\n"
+        f"f = open({str(core.journal._lock_file_path)!r}, 'a+b')\n"
+        "f.seek(0)\n"
+        "try:\n"
+        "    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "    print('ACQUIRED')\n"
+        "    f.seek(0)\n"
+        "    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)\n"
+        "except OSError:\n"
+        "    print('BLOCKED')\n"
+        "finally:\n"
+        "    f.close()\n"
+    )
+    try:
+        with core.journal.mutation_boundary():
+            with core.journal.mutation_boundary():  # reentrant inside one process
+                held = subprocess.run([sys.executable, "-c", lock_probe], capture_output=True, text=True, timeout=10)
+        released = subprocess.run([sys.executable, "-c", lock_probe], capture_output=True, text=True, timeout=10)
+    finally:
+        core.close()
+    assert "BLOCKED" in held.stdout, held.stdout + held.stderr
+    assert "ACQUIRED" in released.stdout, released.stdout + released.stderr
+
+
 def test_f02_policy_reader_cannot_escape_policy_directory(setup):
     core, owner, work, ctx = setup
     (core.config.vault_dir / "PROFILE.md").write_text(
